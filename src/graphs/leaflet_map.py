@@ -595,6 +595,15 @@ def write_leaflet_map_artifact(
     return output_path
 
 
+def well_info_to_map_df(well_info: dict) -> pd.DataFrame:
+    """One row per well from preprocess_well_data, shaped for the results-map wells layer."""
+    columns = ["WellID", "Latitude(WGS84)", "Longitude(WGS84)"]
+    return pd.DataFrame(
+        [[str(well.well_id), well.latitude, well.longitude] for well in well_info.values()],
+        columns=columns,
+    )
+
+
 def save_model_inputs_map_artifact(helper, step_index: int, faults_df: pd.DataFrame, injection_df: pd.DataFrame):
     prefix = "Model inputs map was not generated"
     try:

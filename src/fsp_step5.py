@@ -34,7 +34,7 @@ from fsp.io.external_hydrology import (
     load_external_hydrology_from_step1,
 )
 from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
-from graphs.leaflet_map import save_fault_results_map_artifact
+from graphs.leaflet_map import save_fault_results_map_artifact, well_info_to_map_df
 from graphs.scientific import (
     save_cdf_artifact,
     save_hydrology_input_distribution_histograms_artifact,
@@ -444,6 +444,7 @@ def main():
                 color_scale=map_color_scale,
                 value_min_default=map_value_min,
                 value_max_default=map_value_max,
+                well_df=well_info_to_map_df(well_info),
             )
         else:
             helper.addMessageWithStepIndex(

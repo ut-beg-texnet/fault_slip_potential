@@ -1252,11 +1252,51 @@ def _year_notes(group: list) -> str:
 
 
 def _side_legend(ax, handles=None):
-    kw = {"loc": "center left", "bbox_to_anchor": (1.04, 0.5), "fontsize": 11.5, "markerscale": 1.6,
+    kw = {"loc": "upper left", "bbox_to_anchor": (1.04, 1.0), "fontsize": 11.5, "markerscale": 1.6,
           "borderaxespad": 0.0}
     if handles is not None:
         kw["handles"] = handles
     ax.legend(**kw)
+
+
+def _pct3(x: float) -> str:
+    """Relative difference as a percentage with three decimals (e.g. 0.021%)."""
+    return f"{abs(x) * 100.0:.3f}%"
+
+
+REGIME_SHORT = {"Normal": "Normal", "Reverse": "Reverse", "StrikeSlip": "Strike-slip"}
+
+
+def _error_table(ax, y_top: float, title: str, columns: list, rows: list, note: str | None = None) -> float:
+    """Small table of error numbers to the right of a square axes, below the legend.
+
+    ``rows`` holds (regime, [cell strings]) pairs; each row starts with the fault type's
+    marker. Coordinates are axes fractions. Returns the y just below the table.
+    """
+    x_marker, x_name = 1.06, 1.10
+    x_cols = [1.55 + 0.22 * k for k in range(len(columns))]
+    row_h = 0.042
+    common = {"transform": ax.transAxes, "clip_on": False}
+    ax.text(1.04, y_top, title, ha="left", va="top", fontsize=12, fontweight="bold", color=INK, **common)
+    y = y_top - 0.055
+    for x, col in zip(x_cols, columns):
+        ax.text(x, y, col, ha="right", va="top", fontsize=10, color=INK_2, linespacing=1.1, **common)
+    y -= 0.035 + 0.032 * max(c.count("\n") for c in columns)
+    ax.plot([1.04, x_cols[-1]], [y + 0.012, y + 0.012], color=GRID, lw=1.0, **common)
+    for regime, cells in rows:
+        color, marker = REGIME_STYLE.get(regime, (INK_2, "o"))
+        ax.plot([x_marker], [y - row_h / 2], ls="none", marker=marker, ms=8, color=color,
+                markeredgecolor=SURFACE, **common)
+        ax.text(x_name, y - row_h / 2, REGIME_SHORT.get(regime, regime), ha="left", va="center", fontsize=11,
+                color=INK, **common)
+        for x, cell in zip(x_cols, cells):
+            ax.text(x, y - row_h / 2, cell, ha="right", va="center", fontsize=11, family="DejaVu Sans Mono",
+                    color=INK, **common)
+        y -= row_h
+    if note:
+        ax.text(1.04, y - 0.01, note, ha="left", va="top", fontsize=10, color=INK_2, **common)
+        y -= 0.045
+    return y
 
 
 def pub_fsp_combined(plt, results: list, injection: str, path: Path, fsp_tol: float) -> bool:
@@ -1282,17 +1322,26 @@ def pub_fsp_combined(plt, results: list, injection: str, path: Path, fsp_tol: fl
     handles = [Line2D([], [], color=INK_2, lw=1.2, ls="--", label="Same result")]
     n_faults = n_differ = 0
     seeds = 0
+    max_diff = 0.0
+    shared_rows, mc_rows = [], []
     for r in with_fsp:
         color, marker = REGIME_STYLE.get(r["regime"], (INK_2, "o"))
         t = r["_plot"]["fsp"]
         m = t["matlab_fsp"].to_numpy()
         p = t["python_fsp_matlab_hydro"].to_numpy()
+        d = np.abs(p - m)
+        max_diff = max(max_diff, float(d.max()))
+        shared_rows.append((r["regime"], [f"{d.max():.2f}", f"{d.mean():.3f}",
+                                          f"{int((d < 1e-9).sum())}/{d.size}"]))
         mc = r["_plot"]["fsp_mc"]
         if mc is not None:
             ht = mc.set_index("fault").loc[t["fault"]]
             ax.vlines(m, ht["python_min"].to_numpy(), ht["python_max"].to_numpy(), color=color, lw=5,
                       alpha=0.22, zorder=2)
             seeds = max(seeds, r["summary"]["H"]["seeds"])
+            dm = np.abs(ht["python_mean"].to_numpy() - m)
+            mc_rows.append((r["regime"], [f"{dm.max():.3f}", f"{dm.mean():.3f}",
+                                          f"{ht['python_std'].to_numpy().max():.3f}"]))
         ax.scatter(m, p, s=60, marker=marker, color=color, edgecolor=SURFACE, linewidth=0.8, zorder=3)
         g = r["summary"]["G"]
         n_faults += g["faults"]
@@ -1308,12 +1357,19 @@ def pub_fsp_combined(plt, results: list, injection: str, path: Path, fsp_tol: fl
     ax.set_xlabel(f"Fault slip potential, {MATLAB_NAME}")
     ax.set_ylabel(f"Fault slip potential, {PYTHON_NAME}")
     _side_legend(ax, handles)
-    _callout(ax, f"{n_faults - n_differ} of {n_faults} faults match", n_differ == 0)
+    y = _error_table(ax, 0.6, "Difference, Python − MATLAB (shared samples)",
+                     ["largest\n|Δ|", "mean\n|Δ|", "identical\nfaults"], shared_rows,
+                     note=f"Pass limit: |Δ| ≤ {fsp_tol:g} for every fault")
+    if mc_rows:
+        _error_table(ax, y - 0.02, "Python's own samples: |Python mean − MATLAB|",
+                     ["largest\n|Δ|", "mean\n|Δ|", "largest\nspread σ"], mc_rows)
+    _callout(ax, f"{n_faults - n_differ} of {n_faults} faults match\nlargest difference {max_diff:.2f}",
+             n_differ == 0)
     _save(fig, path)
     return True
 
 
-def pub_pressure_combined(plt, results: list, injection: str, path: Path, rtol: float) -> bool:
+def pub_pressure_combined(plt, results: list, injection: str, path: Path, rtol: float, atol: float) -> bool:
     """MATLAB vs Python pore-pressure increase (every sample × fault) for one injection group."""
     from matplotlib.lines import Line2D
 
@@ -1325,7 +1381,7 @@ def pub_pressure_combined(plt, results: list, injection: str, path: Path, rtol: 
            + _year_notes(group))
     fig, ax = _figure(plt, f"Pressure from injection: Python vs MATLAB, {injection} injection", sub,
                       gridspec_kw=COMBINED_GRID)
-    handles, max_rel, positive = [], 0.0, []
+    handles, max_rel, max_abs, positive, rows = [], 0.0, 0.0, [], []
     for r in group:
         color, marker = REGIME_STYLE.get(r["regime"], (INK_2, "o"))
         m = np.asarray(r["_plot"]["matlab_pressures"], dtype=float).ravel()
@@ -1333,8 +1389,12 @@ def pub_pressure_combined(plt, results: list, injection: str, path: Path, rtol: 
         with np.errstate(divide="ignore", invalid="ignore"):
             rel = np.abs(p - m) / np.abs(m)
         rel = rel[np.isfinite(rel)]
+        absd = np.abs(p - m)
         if rel.size:
             max_rel = max(max_rel, float(rel.max()))
+        max_abs = max(max_abs, float(absd.max()))
+        rows.append((r["regime"], [_pct3(rel.max()) if rel.size else "n/a",
+                                   _pct3(np.median(rel)) if rel.size else "n/a", f"{absd.max():.2f}"]))
         keep = (m > 0) & (p > 0)  # log axes
         positive.append(m[keep])
         ax.scatter(m[keep], p[keep], s=12, marker=marker, color=color, alpha=0.35, linewidth=0, zorder=2)
@@ -1359,7 +1419,9 @@ def pub_pressure_combined(plt, results: list, injection: str, path: Path, rtol: 
         axis.set_major_formatter(plain)
         axis.set_minor_formatter(plt.NullFormatter())
     _side_legend(ax, handles)
-    _callout(ax, f"Largest difference: {_pct(max_rel)}", max_rel <= rtol)
+    _error_table(ax, 0.6, "Difference, Python − MATLAB", ["largest\n%", "median\n%", "largest\npsi"], rows,
+                 note=f"Pass limit: |Δ| ≤ {atol:g} psi + {rtol * 100:g}% of MATLAB's value")
+    _callout(ax, f"Largest difference: {_pct3(max_rel)}\n(largest in psi: {max_abs:.2f})", max_rel <= rtol)
     _save(fig, path)
     return True
 
@@ -1396,7 +1458,7 @@ def pub_fsp_maps(plt, results: list, path: Path) -> bool:
         "Each line is a fault at its real position and orientation, colored by its fault slip potential; triangles "
         "are injection wells. Python reuses MATLAB's random samples, so the top and bottom maps should be identical.",
         2, n, squeeze=False,
-        gridspec_kw={"left": 0.1, "right": 0.9, "top": 0.75, "bottom": 0.1, "wspace": 0.08, "hspace": 0.12},
+        gridspec_kw={"left": 0.1, "right": 0.9, "top": 0.75, "bottom": 0.13, "wspace": 0.08, "hspace": 0.12},
     )
     label_size = 12 if n <= 3 else 11
     extent = []
@@ -1433,7 +1495,8 @@ def pub_fsp_maps(plt, results: list, path: Path) -> bool:
         axes[0, j].set_title(f"{REGIME_PUBLIC.get(r['regime'], r['regime'])}\n{r['injection']} data\nyear {r['year']}",
                              loc="center", fontsize=label_size)
         ok = g["faults_differing"] == 0
-        axes[1, j].set_xlabel(f"{'✓' if ok else '✗'} {n_ok} of {g['faults']}\nfaults match", fontsize=label_size,
+        axes[1, j].set_xlabel(f"{'✓' if ok else '✗'} {n_ok} of {g['faults']}\nfaults match\n"
+                              f"largest |Δ| {g['max_abs_diff']:.2f}", fontsize=label_size,
                               fontweight="bold", color=OK_INK if ok else BAD_INK, labelpad=8)
     pts = np.concatenate(extent)
     pad = 0.08 * float(np.ptp(pts, axis=0).max())
@@ -1461,26 +1524,30 @@ def _overview_cells(r: dict, rtol: float) -> list:
     s = r["summary"]
     a, b2, g, h = s["A"], s["B2"], s["G"], s["H"]
     cells = []
+    days = a["max_days_differing_per_well"]
+    vol = max((abs(w["volume_rel_diff"]) for w in a.get("wells", [])), default=0.0)
+    detail = f"volume Δ {_pct3(vol)}\n{days} day{' differs' if days == 1 else 's differ'} per well"
     if a["status"] == "PASS":
-        cells.append(("Same", "ok"))
+        cells.append((f"Same\n{detail}", "ok"))
     else:
-        cells.append((f"Differs on up to\n{a['max_days_differing_per_well']} days", "bad"))
-    if b2["status"] == "PASS":
-        cells.append((f"Same\n(within {_pct(b2['max_rel'])})", "ok"))
-    else:
-        cells.append((f"Differs\n(up to {_pct(b2['max_rel'])})", "bad"))
+        cells.append((f"Differs\n{detail}", "bad"))
+    detail = f"max Δ {_pct3(b2['max_rel'])}\n({b2['max_abs_psi']:.2f} psi)"
+    cells.append((f"{'Same' if b2['status'] == 'PASS' else 'Differs'}\n{detail}",
+                  "ok" if b2["status"] == "PASS" else "bad"))
     if g["status"] == "n/a":
         cells.append(("No MATLAB values", "na"))
     elif g["status"] == "PASS":
-        cells.append((f"Same for all\n{g['faults']} faults", "ok"))
+        cells.append((f"Same for all\n{g['faults']} faults\nmax |Δ| {g['max_abs_diff']:.2f}", "ok"))
     else:
-        cells.append((f"Differs on {g['faults_differing']}\nof {g['faults']} faults", "bad"))
+        cells.append((f"Differs on {g['faults_differing']}\nof {g['faults']} faults\nmax |Δ| {g['max_abs_diff']:.2f}",
+                      "bad"))
     if h["status"] == "n/a":
         cells.append(("No MATLAB values", "na"))
     elif h["faults_flagged"] == 0:
-        cells.append(("Within normal\nrandom variation", "ok"))
+        cells.append((f"Within normal\nrandom variation\nmax |Δ| {h['max_abs_diff_mean']:.3f}", "ok"))
     else:
-        cells.append((f"{h['faults_flagged']} of {h['faults']} faults outside\nnormal random variation", "warn"))
+        cells.append((f"{h['faults_flagged']} of {h['faults']} faults outside\nnormal random variation\n"
+                      f"max |Δ| {h['max_abs_diff_mean']:.3f}", "warn"))
     return cells
 
 
@@ -1517,13 +1584,16 @@ def pub_overview(plt, results: list, path: Path, rtol: float, fsp_tol: float):
             ax.add_patch(FancyBboxPatch((w0 + j * cw + 0.006, y + 0.08), cw - 0.012, 0.84,
                                         boxstyle="round,pad=0,rounding_size=0.012", facecolor=fill,
                                         edgecolor="none", mutation_aspect=n / 2))
-            ax.text(w0 + (j + 0.5) * cw, y + 0.5, icon + text, ha="center", va="center", fontsize=11, color=ink,
-                    fontweight="bold" if state != "na" else "normal", linespacing=1.3)
+            ax.text(w0 + (j + 0.5) * cw, y + 0.5, icon + text, ha="center", va="center", fontsize=10.5, color=ink,
+                    fontweight="bold" if state != "na" else "normal", linespacing=1.2)
         if r["python_year"] != r["year"]:
             footnotes.append(f"{REGIME_PUBLIC.get(r['regime'], r['regime'])}, {r['injection']} data: MATLAB's result "
                              f"is for {r['year']}; the Python tool limits this case to {r['python_year']}.")
     notes = ["“Same” allows for tiny numerical differences between the two programming languages "
              f"(pressure within {rtol * 100:g}%, fault slip potential within {fsp_tol:g}).",
+             "Δ = Python − MATLAB. Volume and pressure differences are relative to MATLAB's value; fault slip "
+             "potential differences are absolute, on its 0–1 scale. Independent runs: Δ is Python's mean over "
+             "its own runs minus MATLAB.",
              "Shared samples: Python reuses MATLAB's random samples, so results should be identical. Independent "
              "runs: Python draws its own samples; results should agree within normal random variation."] + footnotes
     import textwrap
@@ -1951,7 +2021,7 @@ def main(argv=None) -> int:
             for k, injection in enumerate(("annual", "monthly")):
                 pub_fsp_combined(plt, results, injection, pres / f"{1 + k:02d}_fsp_{injection}.png", args.fsp_tol)
                 pub_pressure_combined(plt, results, injection, pres / f"{3 + k:02d}_pressure_{injection}.png",
-                                      args.kernel_rtol)
+                                      args.kernel_rtol, args.kernel_atol)
             pub_fsp_maps(plt, results, pres / "05_fsp_map.png")
     print(f"\nOverall: {overall}   ({sum(r['passed'] for r in results)}/{len(results)} cases passed exact checks"
           f"{', ' + str(len(errors)) + ' errored' if errors else ''})")

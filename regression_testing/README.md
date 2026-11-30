@@ -108,7 +108,7 @@ D, E and F report KS-test counts (p < 0.01) only.
 
 Each run writes into its own folder, `output/regression_results_<DDMMYYYY_HHMMSS>/` (date and time the run started), so earlier results are never overwritten:
 
-- `presentation/`: six plain-language comparison graphs of MATLAB vs Python (web tool). Each combined graph puts the three fault types (normal, reverse, strike-slip) on one set of axes:
+- `presentation/`: six plain-language comparison graphs of MATLAB vs Python (web tool). Each combined graph puts the three fault types (normal, reverse, strike-slip) on one set of axes. Every graph and overview cell shows the size of the difference (Δ = Python − MATLAB), not only pass/fail. Volume and pressure are given as a relative difference (%), with pressure also in psi. FSP is given as an absolute difference on its 0–1 scale, because a relative error blows up near 0. The FSP and pressure graphs carry a table per fault type with the largest and the typical (mean or median) difference, plus the pass limit.
   - `00_overview.png`: one slide with every case, in four columns (injection schedule, pressure, fault slip potential with shared samples, with independent runs)
   - `01_fsp_annual.png` and `02_fsp_monthly.png`: FSP per fault, MATLAB vs Python with MATLAB's samples (check G). Vertical bars show the range of Python's own Monte Carlo runs (check H). A fault type without an `FSPvalues` export is left out and named in the subtitle. The graph is skipped when no case in the group has that export.
   - `03_pressure_annual.png` and `04_pressure_monthly.png`: pressure at every fault for every MATLAB hydrology sample, MATLAB vs Python's pipeline (check B2)

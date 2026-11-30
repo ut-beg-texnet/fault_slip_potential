@@ -12,7 +12,9 @@ from graphs.leaflet_map import (
     save_fault_results_map_artifact,
     save_hydrology_heatmap_fault_map_artifact,
     save_model_inputs_map_artifact,
+    well_info_to_map_df,
 )
+from fsp.io.wells import preprocess_well_data
 from graphs.hydrology_map import (
     _grid_payload,
     save_direct_hydrology_pressure_map_artifact,
@@ -183,6 +185,53 @@ def test_geomechanics_map_manifest_includes_faults_wells_and_dynamic_range_contr
     assert "fault-row-value-2" in set(fault_layer_df["FaultID"])
     assert "well-row-value-1" in set(wells_layer_df["WellID"])
     assert "well-row-value-2" in set(wells_layer_df["WellID"])
+
+
+def test_results_map_wells_layer_built_from_injection_tool_well_info(tmp_path):
+    helper = DummyHelper(tmp_path)
+    injection_df = pd.DataFrame({
+        "API Number": ["0042301234", "0042301234", "0042305678"],
+        "Surface Latitude": [31.05, 31.05, 31.25],
+        "Surface Longitude": [-100.05, -100.05, -100.25],
+        "Date of Injection": ["2020-01-01", "2020-02-01", "2020-01-01"],
+        "Monthly Injection Volume (BBLs)": [3000.0, 3100.0, 2000.0],
+    })
+    well_df = well_info_to_map_df(preprocess_well_data(injection_df, "injection_tool_data"))
+
+    assert list(well_df.columns) == ["WellID", "Latitude(WGS84)", "Longitude(WGS84)"]
+    assert list(well_df["WellID"]) == ["0042301234", "0042305678"]
+
+    faults_df = pd.DataFrame({
+        "FaultID": ["fault-1"],
+        "Latitude(WGS84)": [31.0],
+        "Longitude(WGS84)": [-100.0],
+        "summary_fsp": [0.4],
+    })
+    output_path = save_fault_results_map_artifact(
+        helper,
+        0,
+        faults_df,
+        artifact_key="fsp-summary-map",
+        title="Summary FSP Map",
+        caption="Leaflet map of summary FSP and pressure results by fault.",
+        display_order=62,
+        result_fields=["summary_fsp"],
+        color="#059669",
+        value_column="summary_fsp",
+        color_scale=FSP_COLOR_SCALE,
+        value_min_default=0.0,
+        value_max_default=1.0,
+        well_df=well_df,
+    )
+
+    manifest = json.load(open(output_path, encoding="utf-8"))
+    layer_keys = [layer["key"] for layer in manifest["layers"]]
+    assert {"injection-wells", "injection-well-1", "injection-well-2"} <= set(layer_keys)
+    assert "injection-well-3" not in layer_keys
+    wells_layer = next(layer for layer in manifest["layers"] if layer["key"] == "injection-wells")
+    wells_layer_df = pd.read_csv(tmp_path / wells_layer["source"]["path"], dtype={"WellID": str})
+    assert list(wells_layer_df["WellID"]) == ["0042301234", "0042305678"]
+    assert manifest["initialView"]["bounds"] == [[31.0, -100.25], [31.25, -100.0]]
 
 
 def test_summary_fsp_map_manifest_uses_fixed_fsp_color_range(tmp_path):
