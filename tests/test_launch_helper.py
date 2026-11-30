@@ -5,10 +5,10 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from TexNetWebToolGPWrappers import TexNetWebToolLaunchHelper
+from fsp_run import DET_HYDROLOGY, FspRun
 from fsp_step4 import (
     SKIPPED_GEOMECHANICS_TERMINAL_MESSAGE,
     _add_hydrology_run_message,
-    _geomechanics_steps_were_skipped,
 )
 
 
@@ -53,10 +53,11 @@ class MessageHelper:
 
 def test_skipped_geomechanics_uses_terminal_hydrology_message():
     helper = MessageHelper(skipped_steps={1, 2})
+    run = FspRun(helper, DET_HYDROLOGY)
 
-    geomechanics_steps_skipped = _geomechanics_steps_were_skipped(helper)
+    geomechanics_steps_skipped = run.geomechanics_skipped()
     _add_hydrology_run_message(
-        helper,
+        run,
         has_faults=False,
         geomechanics_steps_skipped=geomechanics_steps_skipped,
     )
@@ -73,7 +74,7 @@ def test_missing_fault_message_is_retained_without_skipped_geomechanics():
     helper = MessageHelper()
 
     _add_hydrology_run_message(
-        helper,
+        FspRun(helper, DET_HYDROLOGY),
         has_faults=False,
         geomechanics_steps_skipped=False,
     )

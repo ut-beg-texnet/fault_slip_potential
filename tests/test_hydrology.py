@@ -41,14 +41,11 @@ from fsp.probabilistic_fsp import (
     normalize_year_of_interest,
     selected_year_message,
 )
-from fsp_step5 import (
-    _combined_slip_potential_rows,
-    _has_geomechanics_cdf as _step5_has_geomechanics_cdf,
-)
+from fsp_run import is_geomechanics_cdf
+from fsp_step5 import _combined_slip_potential_rows
 from fsp_step6 import (
     _calculate_fsp as _calculate_summary_fsp,
     _fault_summary_for_year,
-    _has_geomechanics_cdf as _step6_has_geomechanics_cdf,
     _run_deterministic_hydro_time_series,
     _summary_map_configuration,
     _summary_map_field_labels,
@@ -506,12 +503,15 @@ def test_combined_slip_potential_averages_legacy_lookup_probabilities():
     assert rows[0]["Year"] == 2025
 
 
-def test_probabilistic_hydrology_recognizes_missing_geomechanics_cdf_as_pressure_only():
-    assert not _step5_has_geomechanics_cdf(pd.DataFrame())
-    assert not _step5_has_geomechanics_cdf(pd.DataFrame({"ID": ["A"], "Pressure": [12.0]}))
-    assert _step5_has_geomechanics_cdf(pd.DataFrame({
+def test_geomechanics_cdf_schema_requires_id_slip_pressure_and_probability():
+    assert not is_geomechanics_cdf(None)
+    assert not is_geomechanics_cdf(pd.DataFrame())
+    assert not is_geomechanics_cdf(pd.DataFrame({"ID": ["A"], "Pressure": [12.0]}))
+    assert not is_geomechanics_cdf(pd.DataFrame({"ID": ["A"], "slip_pressure": [10.0]}))
+    assert is_geomechanics_cdf(pd.DataFrame({
         "ID": ["A"],
         "slip_pressure": [10.0],
+        "probability": [1.0],
     }))
 
 
@@ -526,7 +526,6 @@ def test_summary_fsp_returns_empty_frame_without_geomechanics_cdf():
 
     assert list(fsp_df.columns) == ["ID", "Year", "FSP", "epoch_time"]
     assert fsp_df.empty
-    assert not _step6_has_geomechanics_cdf(pd.DataFrame())
 
 
 def test_summary_fsp_keeps_columns_when_no_fault_ids_match():

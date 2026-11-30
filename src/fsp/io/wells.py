@@ -5,7 +5,7 @@ Port of FSP/core/utilities.jl prepare_well_data_for_pressure_scenario and helper
 import calendar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -126,24 +126,6 @@ def coerce_extrapolate_injection_rates(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in _EXTRAPOLATE_TRUE_STRINGS
     return value is True or value == 1
-
-
-def resolve_extrapolate_injection_rates(
-    get_param: Callable[[int, str], object],
-    current_step: int,
-    data_type: Optional[str] = None,
-) -> bool:
-    """Read extrapolate_injection_rates from current step, then Step 4, then Step 1.
-
-    Only monthly_fsp uses this portal flag (MATLAB monthly CSV checkbox).
-    """
-    if data_type is not None and data_type != "monthly_fsp":
-        return False
-    for step in (current_step, 3, 0):
-        value = get_param(step, "extrapolate_injection_rates")
-        if value is not None:
-            return coerce_extrapolate_injection_rates(value)
-    return False
 
 
 def normalize_wells_to_well_data(

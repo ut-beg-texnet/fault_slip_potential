@@ -12,7 +12,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import numpy as np
 import pandas as pd
-from TexNetWebToolGPWrappers import TexNetWebToolLaunchHelper
 from fsp.monte_carlo.geomechanics_mc import run_geomechanics_mc
 from fsp.geomechanics.stress import calculate_absolute_stresses
 from fsp.geomechanics.validation import (
@@ -30,11 +29,11 @@ from graphs.scientific import (
     save_input_distribution_histograms_artifact,
     save_uncertainty_tornado_artifact,
 )
+from fsp_run import PROB_GEOMECHANICS, FspRun, run_step
 from graphs.leaflet_map import save_fault_results_map_artifact
 from progress import report_progress
 
-STEP = 2   # 0-based index for Step 3
-STEP_PREV = 1  # Step 2 (deterministic geomechanics)
+STEP = PROB_GEOMECHANICS
 
 
 SENSITIVITY_PARAMETERS = {
@@ -556,222 +555,197 @@ def _probabilistic_geomechanics_fault_map_data(
     return map_df
 
 
-def main():
-    scratch_path = sys.argv[1]
-    helper = TexNetWebToolLaunchHelper(scratch_path)
+def _probabilistic_geomechanics(run: FspRun) -> None:
+    helper = run.helper
+    random_seed = run.param("random_seed")
 
-    try:
-        random_seed = helper.getParameterValueWithStepIndexAndParamName(STEP, "random_seed")
+    # ---- Stress inputs from Step 2 ----
+    stress_inputs = run.stress_inputs()
+    friction = float(stress_inputs["friction_coefficient"])
+    stress_model_type = run.stress_model_type()
 
-        # ---- Stress inputs from Step 2 ----
-        stress_inputs = {
-            "reference_depth": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "reference_depth"),
-            "vertical_stress": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "vertical_stress"),
-            "min_horizontal_stress": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "min_horizontal_stress"),
-            "max_horizontal_stress": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "max_horizontal_stress"),
-            "pore_pressure": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "pore_pressure"),
-            "max_stress_azimuth": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "max_stress_azimuth"),
-            "aphi_value": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "aphi_value"),
-            "friction_coefficient": helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "friction_coefficient"),
+    # ---- Uncertainties ----
+    _p = run.param
+
+    if stress_model_type in ("gradients", "all_gradients"):
+        uncertainties = {
+            "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
+            "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
+            "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
+            "max_horizontal_stress_uncertainty": _p("max_horizontal_stress_gradient_uncertainty"),
+            "min_horizontal_stress_uncertainty": _p("min_horizontal_stress_gradient_uncertainty"),
+            "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
+            "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
+            "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
         }
-        friction = float(stress_inputs["friction_coefficient"])
-        stress_model_type = helper.getParameterValueWithStepIndexAndParamName(STEP_PREV, "stress_model_type") or "gradients"
+    elif stress_model_type == "aphi_min" or (
+        stress_model_type == "aphi_model" and stress_inputs["min_horizontal_stress"] is not None
+    ):
+        stress_model_type = "aphi_min"
+        uncertainties = {
+            "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
+            "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
+            "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
+            "aphi_value_uncertainty": _p("aphi_value_uncertainty"),
+            "min_horizontal_stress_uncertainty": _p("min_horizontal_stress_gradient_uncertainty"),
+            "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
+            "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
+            "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
+        }
+    else:
+        stress_model_type = "aphi_no_min"
+        uncertainties = {
+            "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
+            "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
+            "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
+            "aphi_value_uncertainty": _p("aphi_value_uncertainty"),
+            "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
+            "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
+            "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
+        }
 
-        # ---- Uncertainties ----
-        def _p(name):
-            return helper.getParameterValueWithStepIndexAndParamName(STEP, name)
+    validate_stress_inputs(stress_inputs, friction, stress_model_type)
+    validate_geomechanics_uncertainties(
+        stress_inputs,
+        friction,
+        uncertainties,
+        {key: label for key, (_column, label) in SENSITIVITY_PARAMETERS.items()},
+    )
 
-        if stress_model_type in ("gradients", "all_gradients"):
-            uncertainties = {
-                "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
-                "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
-                "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
-                "max_horizontal_stress_uncertainty": _p("max_horizontal_stress_gradient_uncertainty"),
-                "min_horizontal_stress_uncertainty": _p("min_horizontal_stress_gradient_uncertainty"),
-                "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
-                "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
-                "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
-            }
-        elif stress_model_type == "aphi_min" or (
-            stress_model_type == "aphi_model" and stress_inputs["min_horizontal_stress"] is not None
-        ):
-            stress_model_type = "aphi_min"
-            uncertainties = {
-                "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
-                "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
-                "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
-                "aphi_value_uncertainty": _p("aphi_value_uncertainty"),
-                "min_horizontal_stress_uncertainty": _p("min_horizontal_stress_gradient_uncertainty"),
-                "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
-                "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
-                "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
-            }
-        else:
-            stress_model_type = "aphi_no_min"
-            uncertainties = {
-                "vertical_stress_gradient_uncertainty": _p("vertical_stress_gradient_uncertainty"),
-                "initial_pore_pressure_gradient_uncertainty": _p("initial_pore_pressure_gradient_uncertainty"),
-                "max_stress_azimuth_uncertainty": _p("max_stress_azimuth_uncertainty"),
-                "aphi_value_uncertainty": _p("aphi_value_uncertainty"),
-                "strike_angles_uncertainty": _p("strike_angles_uncertainty"),
-                "dip_angles_uncertainty": _p("dip_angles_uncertainty"),
-                "friction_coefficient_uncertainty": _p("friction_coefficient_uncertainty"),
-            }
+    # ---- Load faults ----
+    report_progress("Loading fault data")
+    fault_inputs = run.require_faults("probabilistic geomechanics")
+    fault_inputs = fault_inputs.drop(columns=["FrictionCoefficient"], errors="ignore")
 
-        validate_stress_inputs(stress_inputs, friction, stress_model_type)
-        validate_geomechanics_uncertainties(
-            stress_inputs,
-            friction,
-            uncertainties,
-            {key: label for key, (_column, label) in SENSITIVITY_PARAMETERS.items()},
+    n_sims = int(run.param("mc_iterations") or 1000)
+
+    # ---- Run MC ----
+    report_progress("Running Monte Carlo simulations")
+    mc_results, sample_inputs_df = run_geomechanics_mc(
+        stress_inputs, fault_inputs, n_sims, uncertainties,
+        stress_model_type, friction,
+        random_seed=int(random_seed) if random_seed is not None else None,
+        return_sample_inputs=True,
+    )
+
+    # Portal CSV not needed; graph artifact covers this output.
+    # run.save_dataset("prob_geomechanics_results", mc_results)
+
+    # ---- Load deterministic results for CDF colours ----
+    det_df = run.deterministic_geomechanics()
+
+    report_progress("Building probability curves")
+    cdf_df = _prob_geomechanics_cdf(mc_results, det_df)
+    run.save_dataset("prob_geomechanics_cdf_graph_data", cdf_df)
+    save_cdf_artifact(
+        helper,
+        STEP,
+        cdf_df,
+        artifact_key="fsp-probabilistic-geomechanics-cdf",
+        title="Probabilistic Geomechanics CDF",
+        pressure_label="Delta Pore Pressure to Slip (psi)",
+        probability_label="Cumulative Probability",
+        display_order=30,
+    )
+
+    save_input_distribution_histograms_artifact(
+        helper,
+        STEP,
+        sample_inputs_df,
+        mc_results,
+        artifact_key="fsp-probabilistic-geomechanics-histogram",
+        title="Probabilistic Geomechanics Histogram",
+        display_order=31,
+    )
+
+    # ---- Statistics ----
+    stats_df = (
+        mc_results.assign(SlipPressure=pd.to_numeric(mc_results["SlipPressure"], errors="coerce"))
+        .dropna(subset=["SlipPressure"])
+        .groupby("FaultID")["SlipPressure"]
+        .agg(
+            Mean="mean",
+            StdDev=lambda values: float(np.std(values)),
+            Median="median",
+            Min="min",
+            Max="max",
         )
+        .reset_index()
+    )
+    for column in ["Mean", "StdDev", "Median", "Min", "Max"]:
+        stats_df[column] = stats_df[column].round(2)
+    stats_df["FaultID"] = stats_df["FaultID"].astype(str)
+    #helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "prob_geomechanics_stats", stats_df)
 
-        # ---- Load faults ----
-        report_progress("Loading fault data")
-        faults_path = helper.getDatasetFilePathWithStepIndexAndParamName(STEP, "faults")
-        if faults_path is None:
-            raise ValueError("No fault dataset provided.")
-        fault_inputs = pd.read_csv(faults_path, dtype={"FaultID": str})
-        if fault_inputs.empty:
-            raise ValueError("A fault dataset is required to run probabilistic geomechanics. Skip this step for injection-pressure-only runs.")
-        fault_inputs = fault_inputs.drop(columns=["FrictionCoefficient"], errors="ignore")
+    report_progress("Generating fault map and sensitivity analysis")
+    fault_map_df = _probabilistic_geomechanics_fault_map_data(fault_inputs, stats_df, det_df)
+    # Portal CSV not needed; graph artifact covers this output.
+    # if helper.getParameterStateWithStepIndexAndParamName(STEP, "faults_with_prob_geomechanics_results") is not None:
+    #     helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "faults_with_prob_geomechanics_results", fault_map_df)
+    save_fault_results_map_artifact(
+        helper,
+        STEP,
+        fault_map_df,
+        artifact_key="fsp-probabilistic-geomechanics-map",
+        title="Probabilistic Geomechanics Fault Map",
+        caption="Leaflet map of probabilistic geomechanics fault results.",
+        display_order=34,
+        result_fields=PROBABILISTIC_GEOMECHANICS_RESULT_FIELDS,
+        color="#2563eb",
+        value_column="Mean",
+        legend_title="Mean Probabilistic Pore Pressure to Slip",
+        field_labels=PROBABILISTIC_GEOMECHANICS_FIELD_LABELS,
+    )
 
-        n_sims = int(helper.getParameterValueWithStepIndexAndParamName(STEP, "mc_iterations") or 1000)
+    variability_df = _uncertainty_variability_data(uncertainties, stress_model_type, stress_inputs, fault_inputs)
+    # Portal CSV not needed; graph artifact covers this output.
+    # helper.saveDataFrameAsParameterWithStepIndexAndParamName(
+    #     STEP,
+    #     "uncertainty_variability_tornado_chart_data",
+    #     variability_df,
+    # )
+    save_uncertainty_tornado_artifact(
+        helper,
+        STEP,
+        variability_df,
+        artifact_key="fsp-geomechanics-input-variability-tornado",
+        title="Variability in Inputs",
+        x_label="Percent Deviation [%]",
+        display_order=32,
+    )
 
-        # ---- Run MC ----
-        report_progress("Running Monte Carlo simulations")
-        mc_results, sample_inputs_df = run_geomechanics_mc(
-            stress_inputs, fault_inputs, n_sims, uncertainties,
-            stress_model_type, friction,
-            random_seed=int(random_seed) if random_seed is not None else None,
-            return_sample_inputs=True,
-        )
+    uncertainty_df = _fault_sensitivity_tornado_data(stress_inputs, fault_inputs, uncertainties, stress_model_type)
+    # Portal CSV not needed; graph artifact covers this output.
+    # helper.saveDataFrameAsParameterWithStepIndexAndParamName(
+    #     STEP,
+    #     "prob_geomechanics_fault_sensitivity_tornado_chart_data",
+    #     uncertainty_df,
+    # )
+    save_uncertainty_tornado_artifact(
+        helper,
+        STEP,
+        uncertainty_df,
+        artifact_key="fsp-geomechanics-uncertainty-variability-tornado",
+        title="Fault Sensitivity Analysis",
+        x_label="Delta Pore Pressure to Slip [psi]",
+        display_order=33,
+    )
 
-        # Portal CSV not needed; graph artifact covers this output.
-        # helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "prob_geomechanics_results", mc_results)
+    #sensitivity_df = _fault_sensitivity_data(mc_results, det_df)
+    '''
+    save_fault_sensitivity_artifact(
+        helper,
+        STEP,
+        sensitivity_df,
+        artifact_key="fsp-geomechanics-fault-sensitivity",
+        title="Geomechanics Fault Sensitivity",
+        display_order=33,
+    )
+    '''
 
-        # ---- Load deterministic results for CDF colours ----
-        det_path = helper.getDatasetFilePathWithStepIndexAndParamName(STEP_PREV, "det_geomechanics_results")
-        det_df = pd.read_csv(det_path, dtype={"FaultID": str, "ID": str}) if det_path else pd.DataFrame()
 
-        report_progress("Building probability curves")
-        cdf_df = _prob_geomechanics_cdf(mc_results, det_df)
-        helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "prob_geomechanics_cdf_graph_data", cdf_df)
-        save_cdf_artifact(
-            helper,
-            STEP,
-            cdf_df,
-            artifact_key="fsp-probabilistic-geomechanics-cdf",
-            title="Probabilistic Geomechanics CDF",
-            pressure_label="Delta Pore Pressure to Slip (psi)",
-            probability_label="Cumulative Probability",
-            display_order=30,
-        )
-
-        save_input_distribution_histograms_artifact(
-            helper,
-            STEP,
-            sample_inputs_df,
-            mc_results,
-            artifact_key="fsp-probabilistic-geomechanics-histogram",
-            title="Probabilistic Geomechanics Histogram",
-            display_order=31,
-        )
-
-        # ---- Statistics ----
-        stats_df = (
-            mc_results.assign(SlipPressure=pd.to_numeric(mc_results["SlipPressure"], errors="coerce"))
-            .dropna(subset=["SlipPressure"])
-            .groupby("FaultID")["SlipPressure"]
-            .agg(
-                Mean="mean",
-                StdDev=lambda values: float(np.std(values)),
-                Median="median",
-                Min="min",
-                Max="max",
-            )
-            .reset_index()
-        )
-        for column in ["Mean", "StdDev", "Median", "Min", "Max"]:
-            stats_df[column] = stats_df[column].round(2)
-        stats_df["FaultID"] = stats_df["FaultID"].astype(str)
-        #helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "prob_geomechanics_stats", stats_df)
-
-        report_progress("Generating fault map and sensitivity analysis")
-        fault_map_df = _probabilistic_geomechanics_fault_map_data(fault_inputs, stats_df, det_df)
-        # Portal CSV not needed; graph artifact covers this output.
-        # if helper.getParameterStateWithStepIndexAndParamName(STEP, "faults_with_prob_geomechanics_results") is not None:
-        #     helper.saveDataFrameAsParameterWithStepIndexAndParamName(STEP, "faults_with_prob_geomechanics_results", fault_map_df)
-        save_fault_results_map_artifact(
-            helper,
-            STEP,
-            fault_map_df,
-            artifact_key="fsp-probabilistic-geomechanics-map",
-            title="Probabilistic Geomechanics Fault Map",
-            caption="Leaflet map of probabilistic geomechanics fault results.",
-            display_order=34,
-            result_fields=PROBABILISTIC_GEOMECHANICS_RESULT_FIELDS,
-            color="#2563eb",
-            value_column="Mean",
-            legend_title="Mean Probabilistic Pore Pressure to Slip",
-            field_labels=PROBABILISTIC_GEOMECHANICS_FIELD_LABELS,
-        )
-
-        variability_df = _uncertainty_variability_data(uncertainties, stress_model_type, stress_inputs, fault_inputs)
-        # Portal CSV not needed; graph artifact covers this output.
-        # helper.saveDataFrameAsParameterWithStepIndexAndParamName(
-        #     STEP,
-        #     "uncertainty_variability_tornado_chart_data",
-        #     variability_df,
-        # )
-        save_uncertainty_tornado_artifact(
-            helper,
-            STEP,
-            variability_df,
-            artifact_key="fsp-geomechanics-input-variability-tornado",
-            title="Variability in Inputs",
-            x_label="Percent Deviation [%]",
-            display_order=32,
-        )
-
-        uncertainty_df = _fault_sensitivity_tornado_data(stress_inputs, fault_inputs, uncertainties, stress_model_type)
-        # Portal CSV not needed; graph artifact covers this output.
-        # helper.saveDataFrameAsParameterWithStepIndexAndParamName(
-        #     STEP,
-        #     "prob_geomechanics_fault_sensitivity_tornado_chart_data",
-        #     uncertainty_df,
-        # )
-        save_uncertainty_tornado_artifact(
-            helper,
-            STEP,
-            uncertainty_df,
-            artifact_key="fsp-geomechanics-uncertainty-variability-tornado",
-            title="Fault Sensitivity Analysis",
-            x_label="Delta Pore Pressure to Slip [psi]",
-            display_order=33,
-        )
-
-        #sensitivity_df = _fault_sensitivity_data(mc_results, det_df)
-        '''
-        save_fault_sensitivity_artifact(
-            helper,
-            STEP,
-            sensitivity_df,
-            artifact_key="fsp-geomechanics-fault-sensitivity",
-            title="Geomechanics Fault Sensitivity",
-            display_order=33,
-        )
-        '''
-
-        helper.setSuccessForStepIndex(STEP, True)
-
-    except Exception as e:
-        helper.addMessageWithStepIndex(STEP, str(e), 2)
-        helper.setSuccessForStepIndex(STEP, False)
-        helper.writeResultsFile()
-        sys.exit(1)
-
-    helper.writeResultsFile()
+def main():
+    run_step(STEP, _probabilistic_geomechanics)
 
 
 if __name__ == "__main__":

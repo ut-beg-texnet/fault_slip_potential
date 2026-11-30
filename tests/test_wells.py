@@ -14,7 +14,6 @@ from fsp.io.wells import (
     injection_rate_data_to_d3_bbl_day,
     normalize_wells_to_well_data,
     preprocess_well_data,
-    resolve_extrapolate_injection_rates,
 )
 
 
@@ -57,33 +56,6 @@ class TestCoerceExtrapolateFlag:
         assert coerce_extrapolate_injection_rates(0) is False
         assert coerce_extrapolate_injection_rates("false") is False
         assert coerce_extrapolate_injection_rates("") is False
-
-    def test_resolve_uses_first_non_none_step_and_does_not_default_true(self):
-        values = {4: None, 3: None, 0: None}
-        assert resolve_extrapolate_injection_rates(
-            lambda step, _name: values.get(step), 4,
-        ) is False
-
-        values[3] = "false"
-        assert resolve_extrapolate_injection_rates(
-            lambda step, _name: values.get(step), 4,
-        ) is False
-
-        values[4] = "true"
-        assert resolve_extrapolate_injection_rates(
-            lambda step, _name: values.get(step), 4,
-        ) is True
-        assert resolve_extrapolate_injection_rates(
-            lambda step, _name: values.get(step), 4, "monthly_fsp",
-        ) is True
-
-    def test_resolve_ignores_flag_unless_monthly_fsp(self):
-        get_param = lambda step, _name: "true"
-        assert resolve_extrapolate_injection_rates(get_param, 3, "annual_fsp") is False
-        assert resolve_extrapolate_injection_rates(
-            get_param, 3, "injection_tool_data",
-        ) is False
-        assert resolve_extrapolate_injection_rates(get_param, 3, "monthly_fsp") is True
 
 
 class TestMonthlyRateSeries:
