@@ -80,23 +80,14 @@ from fsp.hydrology.pressure_field import (  # noqa: E402
 )
 from fsp.hydrology.theis import _NUMBA_AVAILABLE  # noqa: E402
 from fsp.io.faults import load_faults_csv  # noqa: E402
-from fsp.io.wells import (  # noqa: E402
-    get_date_bounds,
-    load_injection_wells,
-    normalize_wells_to_well_data,
-    preprocess_well_data,
-)
+from fsp.hydrology.scenario import InjectionScenario, evaluation_date  # noqa: E402
+from fsp.io.wells import load_injection_wells  # noqa: E402
 from fsp.models.hydrology import HydrologyParams  # noqa: E402
 from fsp.monte_carlo.geomechanics_mc import run_geomechanics_mc  # noqa: E402
-from fsp.monte_carlo.hydrology_mc import (  # noqa: E402
-    _run_all_sims_batched,
-    _single_sim_pressure,
-    run_hydrology_mc_time_series,
-)
+from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series  # noqa: E402
 from fsp.probabilistic_fsp import (  # noqa: E402
     displayed_legacy_fsp,
     legacy_fsp,
-    normalize_year_of_interest,
 )
 
 FT_TO_M = 0.3048
@@ -486,12 +477,13 @@ class PythonInputs:
     data_type: str
     faults: pd.DataFrame           # as loaded by production load_faults_csv
     wells_df: pd.DataFrame         # as loaded by production load_injection_wells
-    wells: list                    # normalized ProcessedWellData
-    year: int                      # after normalize_year_of_interest
+    wells: list                    # scenario.wells_at(year): ProcessedWellData
+    year: int                      # after the scenario's year-of-interest clamp
     cutoff: date
     date_bounds: tuple
     consistency: dict = field(default_factory=dict)
     epsg: int = 0
+    scenario: InjectionScenario | None = None
 
 
 def _web_input_frames(c: MatlabCase, files: dict):
@@ -586,8 +578,9 @@ def build_python_inputs(c: MatlabCase, proj: Projector, out_dir: Path, inputs_di
     # Load everything back through production code, as the portal steps do.
     faults = load_faults_csv(str(faults_csv))
     wells_df = load_injection_wells(str(wells_csv), data_type)
-    bounds = get_date_bounds(wells_df)
-    year, _start_year, _end_year = normalize_year_of_interest(c.year, bounds[0], bounds[1])
+    scenario = InjectionScenario(wells_df, data_type, c.extrapolate)
+    bounds = (scenario.start_date, scenario.end_date)
+    year = scenario.window(c.year).year
     if year != c.year:
         last_row = datenum_to_date(max(float(s[-1, 0]) for s in c.matlab_schedules))
         c.notes.append(
@@ -596,13 +589,10 @@ def build_python_inputs(c: MatlabCase, proj: Projector, out_dir: Path, inputs_di
             + (f" with injection extrapolated to {last_row}" if c.extrapolate else "")
             + ". B2, C, D and H therefore compare Python at a different year than MATLAB; B1 and G use "
             "MATLAB's own year and are unaffected.")
-    cutoff = date(year - 1, 12, 31)
-    wells = normalize_wells_to_well_data(
-        preprocess_well_data(wells_df, data_type), data_type, cutoff,
-        extrapolate_injection_rates=c.extrapolate,
-    )
+    cutoff = evaluation_date(year)
+    wells = scenario.wells_at(year)
     return PythonInputs(faults_csv, wells_csv, data_type, faults, wells_df, wells, year, cutoff, bounds,
-                        consistency, proj.epsg)
+                        consistency, proj.epsg, scenario)
 
 
 # =============================================================================
@@ -783,9 +773,10 @@ def check_b1_kernel(c: MatlabCase, strho, D_matlab: np.ndarray, rtol, atol) -> d
 
 
 def _pipeline_pressures(py: PythonInputs, strho, D: np.ndarray, use_numba: bool) -> np.ndarray:
-    if use_numba:
-        return _run_all_sims_batched(py.wells, strho, D, [py.year])[py.year]
-    return np.vstack([_single_sim_pressure(py.wells, st, D, [py.year])[py.year] for st in strho])
+    samples = py.scenario.fault_pressure_samples(
+        None, None, [py.year], strho, backend="numba" if use_numba else "scipy", n_jobs=-1 if use_numba else 1, distances_m=D,
+    )
+    return samples[py.year]
 
 
 def check_b2_pipeline(c, py, strho, D_matlab, rtol, atol) -> dict:
@@ -846,7 +837,7 @@ def check_d_hydro_mc(c: MatlabCase, py: PythonInputs, seed: int, n_iter: int) ->
     hp.validate()
     np.random.seed(seed)  # Step 5 itself is unseeded; seed here for a reproducible report
     res, samples = run_hydrology_mc_time_series(
-        hp, py.wells, py.faults, [py.year], return_sample_inputs=True, result_mode="raw",
+        hp, py.scenario, py.faults, [py.year], return_sample_inputs=True, result_mode="raw",
     )
     res = res[res["Year"] == py.year]
     fault_ids = py.faults["FaultID"].astype(str).to_list()
@@ -1130,7 +1121,7 @@ def check_h_fsp_mc(c: MatlabCase, py: PythonInputs, seed: int, n_seeds: int, geo
                                   c.friction, random_seed=s)
         geo_p = geo["SlipPressure"].to_numpy().reshape(len(fids), geo_iter)  # fault-major
         np.random.seed(s)
-        res = run_hydrology_mc_time_series(hp, py.wells, py.faults, [py.year], result_mode="raw")
+        res = run_hydrology_mc_time_series(hp, py.scenario, py.faults, [py.year], result_mode="raw")
         res = res[res["Year"] == py.year]
         hyd = res.pivot(index="SimulationID", columns="ID", values="Pressure")[fids].to_numpy()
         runs[k] = [legacy_fsp(geo_p[i], hyd[:, i]) for i in range(len(fids))]

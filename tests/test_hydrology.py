@@ -31,6 +31,7 @@ from fsp.geomechanics.slip import (
 from fsp.io.wells import preprocess_well_data, normalize_wells_to_well_data
 from fsp.io.coords import create_projected_spatial_grid
 from fsp.models.hydrology import HydrologyParams
+from fsp.hydrology.scenario import InjectionScenario, normalize_year_of_interest, selected_year_message
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
 from fsp.probabilistic_fsp import (
     _matlab_ecdf_lookup,
@@ -38,20 +39,28 @@ from fsp.probabilistic_fsp import (
     displayed_legacy_fsp,
     legacy_fsp,
     legacy_fsp_probabilities,
-    normalize_year_of_interest,
-    selected_year_message,
 )
 from fsp_run import is_geomechanics_cdf
 from fsp_step5 import _combined_slip_potential_rows
 from fsp_step6 import (
     _calculate_fsp as _calculate_summary_fsp,
     _fault_summary_for_year,
-    _run_deterministic_hydro_time_series,
     _summary_map_configuration,
     _summary_map_field_labels,
-    _time_series_well_data,
 )
 from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
+
+
+def _annual_scenario():
+    """One well injecting 1000 bbl/day from 2020 through 2022 (annual EndYear is exclusive)."""
+    return InjectionScenario(pd.DataFrame({
+        "WellID": ["well-1"],
+        "Latitude(WGS84)": [30.0],
+        "Longitude(WGS84)": [-97.0],
+        "StartYear": [2020],
+        "EndYear": [2023],
+        "InjectionRate(bbl/day)": [1000.0],
+    }), "annual_fsp")
 
 
 class TestCalcST:
@@ -215,15 +224,7 @@ class TestHydrologyMonteCarloSamples:
             },
             n_iterations=3,
         )
-        well = SimpleNamespace(
-            well_id="well-1",
-            latitude=30.0,
-            longitude=-97.0,
-            start_date=date(2020, 1, 1),
-            start_year=2020,
-            days=np.array([1.0, 365.0]),
-            rates=np.array([1000.0, 1200.0]),
-        )
+        scenario = _annual_scenario()
         faults = pd.DataFrame({
             "FaultID": ["fault-1"],
             "Latitude(WGS84)": [30.05],
@@ -232,7 +233,7 @@ class TestHydrologyMonteCarloSamples:
 
         results_df, sample_inputs_df = run_hydrology_mc_time_series(
             params,
-            [well],
+            scenario,
             faults,
             [2021],
             n_jobs=1,
@@ -265,15 +266,7 @@ class TestHydrologyMonteCarloSamples:
             plus_minus={},
             n_iterations=3,
         )
-        well = SimpleNamespace(
-            well_id="well-1",
-            latitude=30.0,
-            longitude=-97.0,
-            start_date=date(2020, 1, 1),
-            start_year=2020,
-            days=np.array([1.0, 365.0]),
-            rates=np.array([1000.0, 1200.0]),
-        )
+        scenario = _annual_scenario()
         faults = pd.DataFrame({
             "FaultID": ["fault-1", "fault-2"],
             "Latitude(WGS84)": [30.05, 30.1],
@@ -281,10 +274,10 @@ class TestHydrologyMonteCarloSamples:
         })
 
         raw_df = run_hydrology_mc_time_series(
-            params, [well], faults, [2021, 2022], n_jobs=1
+            params, scenario, faults, [2021, 2022], n_jobs=1
         )
         mean_df = run_hydrology_mc_time_series(
-            params, [well], faults, [2021, 2022], n_jobs=1, result_mode="mean"
+            params, scenario, faults, [2021, 2022], n_jobs=1, result_mode="mean"
         )
 
         expected = (
@@ -313,15 +306,7 @@ class TestHydrologyMonteCarloSamples:
             plus_minus={},
             n_iterations=3,
         )
-        well = SimpleNamespace(
-            well_id="well-1",
-            latitude=30.0,
-            longitude=-97.0,
-            start_date=date(2020, 1, 1),
-            start_year=2020,
-            days=np.array([1.0, 365.0]),
-            rates=np.array([1000.0, 1200.0]),
-        )
+        scenario = _annual_scenario()
         faults = pd.DataFrame({
             "FaultID": ["fault-1", "fault-2"],
             "Latitude(WGS84)": [30.05, 30.1],
@@ -330,7 +315,7 @@ class TestHydrologyMonteCarloSamples:
 
         samples_df = run_hydrology_mc_time_series(
             params,
-            [well],
+            scenario,
             faults,
             [2021, 2022],
             n_jobs=1,
@@ -353,20 +338,12 @@ class TestHydrologyMonteCarloSamples:
             plus_minus={},
             n_iterations=3,
         )
-        well = SimpleNamespace(
-            well_id="well-1",
-            latitude=30.0,
-            longitude=-97.0,
-            start_date=date(2020, 1, 1),
-            start_year=2020,
-            days=np.array([1.0, 365.0]),
-            rates=np.array([1000.0, 1200.0]),
-        )
+        scenario = _annual_scenario()
         faults = pd.DataFrame(columns=["FaultID", "Latitude(WGS84)", "Longitude(WGS84)"])
 
         results_df, sample_inputs_df = run_hydrology_mc_time_series(
             params,
-            [well],
+            scenario,
             faults,
             [2021],
             n_jobs=1,
@@ -668,7 +645,7 @@ def test_summary_fault_values_use_only_the_selected_year():
     assert summary.loc["C", "summary_pressure"] == pytest.approx(0.0)
 
 
-def _shut_in_summary_inputs():
+def _shut_in_scenario():
     """One monthly well injecting 2020-01..2022-12, then shut in; one fault ~1 km away."""
     wells = pd.DataFrame([
         {
@@ -687,41 +664,28 @@ def _shut_in_summary_inputs():
         "Latitude(WGS84)": [31.209],
         "Longitude(WGS84)": [-103.70],
     })
-    year_of_interest, start_year, end_year = normalize_year_of_interest(
-        2021, date(2020, 1, 1), date(2022, 12, 31)
-    )
-    return preprocess_well_data(wells, "monthly_fsp"), faults, year_of_interest, start_year, end_year
+    return InjectionScenario(wells, "monthly_fsp"), faults
 
 
 def test_summary_time_series_diffuses_after_shut_in_past_year_of_interest():
-    well_info, faults, year_of_interest, start_year, end_year = _shut_in_summary_inputs()
-    years = list(range(start_year, end_year + 1))
+    scenario, faults = _shut_in_scenario()
+    window = scenario.window(2021)
     STRho = calcST(100.0, 0.1, 200.0, 1000.0, 8e-4, 9.81, 3.6e-10, 1.08e-9)
+    lats, lons = faults["Latitude(WGS84)"], faults["Longitude(WGS84)"]
 
-    pressure = _run_deterministic_hydro_time_series(
-        STRho,
-        _time_series_well_data(well_info, "monthly_fsp", end_year, False),
-        faults,
-        years,
-    ).set_index("Year")["Pressure"]
+    pressure = scenario.fault_pressures(lats, lons, window.years, STRho)
 
     # 2023 is evaluated at 2022-12-31, the last injection day; later years only diffuse.
-    assert pressure[2023] > pressure[2024] > pressure[2025]
+    assert pressure[2023][0] > pressure[2024][0] > pressure[2025][0]
 
     # Years up to the year of interest match a rate history truncated there.
-    truncated = normalize_wells_to_well_data(
-        well_info, "monthly_fsp", date(year_of_interest - 1, 12, 31),
-        extrapolate_injection_rates=False,
-    )
-    truncated_pressure = _run_deterministic_hydro_time_series(
-        STRho, truncated, faults, years
-    ).set_index("Year")["Pressure"]
-    head = [yr for yr in years if yr <= year_of_interest]
-    assert pressure[head].tolist() == truncated_pressure[head].tolist()
+    head = [yr for yr in window.years if yr <= window.year]
+    truncated = scenario.fault_pressures(lats, lons, head, STRho)
+    assert [pressure[yr].tolist() for yr in head] == [truncated[yr].tolist() for yr in head]
 
 
 def test_summary_monte_carlo_time_series_diffuses_after_shut_in():
-    well_info, faults, _, start_year, end_year = _shut_in_summary_inputs()
+    scenario, faults = _shut_in_scenario()
     params = HydrologyParams(
         aquifer_thickness=100.0,
         porosity=0.1,
@@ -736,9 +700,9 @@ def test_summary_monte_carlo_time_series_diffuses_after_shut_in():
 
     pressure = run_hydrology_mc_time_series(
         params,
-        _time_series_well_data(well_info, "monthly_fsp", end_year, False),
+        scenario,
         faults,
-        list(range(start_year, end_year + 1)),
+        scenario.window(2021).years,
         n_jobs=1,
         result_mode="mean",
     ).set_index("Year")["Pressure"]

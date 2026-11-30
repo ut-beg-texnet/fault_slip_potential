@@ -12,18 +12,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import pandas as pd
 import numpy as np
-from datetime import date
-from fsp.io.wells import (
-    preprocess_well_data,
-    get_date_bounds,
-    normalize_wells_to_well_data,
-)
+from fsp.hydrology.scenario import InjectionScenario
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
-from fsp.probabilistic_fsp import (
-    displayed_legacy_fsp,
-    normalize_year_of_interest,
-    selected_year_message,
-)
+from fsp.probabilistic_fsp import displayed_legacy_fsp
 from fsp.io.external_hydrology import (
     external_year_message,
     interpolate_fault_pressures,
@@ -181,31 +172,17 @@ def _probabilistic_hydrology(run: FspRun) -> None:
     # ---- Load injection wells ----
     report_progress("Loading wells and faults")
     inj_df, inj_type = run.injection()
-
-    inj_start_date, inj_end_date = get_date_bounds(inj_df)
-    year_of_interest, start_year, end_year = normalize_year_of_interest(
-        requested_year, inj_start_date, inj_end_date
-    )
-    year_message = selected_year_message(requested_year, year_of_interest, start_year, end_year)
-    if year_message:
-        run.warn(year_message)
-    years_to_analyze = list(range(start_year, end_year + 1))
-
-    # Pre-process wells (keep raw data for per-year cutoff)
-    well_info = preprocess_well_data(inj_df, inj_type)
-
-    cutoff_date = date(year_of_interest - 1, 12, 31)
-    extrapolate_injection_rates = run.extrapolate_injection_rates(inj_type)
-    well_data_list = normalize_wells_to_well_data(
-        well_info, inj_type, cutoff_date,
-        extrapolate_injection_rates=extrapolate_injection_rates,
-    )
+    scenario = InjectionScenario(inj_df, inj_type, run.extrapolate_injection_rates(inj_type))
+    window = scenario.window(requested_year)
+    if window.message:
+        run.warn(window.message)
+    year_of_interest = window.year
 
     # ---- Run MC ----
     raw_hydro_results_enabled = run.has_param("prob_hydrology_results")
     report_progress("Running Monte Carlo pressure simulations")
     mc_results, hydro_sample_inputs = run_hydrology_mc_time_series(
-        hydro_params, well_data_list, fault_df, years_to_analyze,
+        hydro_params, scenario, fault_df, window.years,
         return_sample_inputs=True,
         result_mode="raw" if raw_hydro_results_enabled else "year_samples",
         sample_year=year_of_interest,
@@ -332,7 +309,7 @@ def _probabilistic_hydrology(run: FspRun) -> None:
             color_scale=map_color_scale,
             value_min_default=map_value_min,
             value_max_default=map_value_max,
-            well_df=well_info_to_map_df(well_info),
+            well_df=well_info_to_map_df(scenario.well_info),
         )
     else:
         run.warn(

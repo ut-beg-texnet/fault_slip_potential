@@ -1,34 +1,9 @@
 """Legacy-compatible helpers for probabilistic fault slip potential."""
 
-from datetime import date
-
 import numpy as np
 
 # MATLAB UI displayed FSP with two decimal places (%0.2f).
 _FSP_DISPLAY_DECIMALS = 2
-
-
-def normalize_year_of_interest(
-    requested_year: int,
-    injection_start_date: date,
-    injection_end_date: date,
-    diffusion_years: int = 3,
-) -> tuple[int, int, int]:
-    """Clamp a selected year to the injection and diffusion model window."""
-    start_year = injection_start_date.year
-    end_year = injection_end_date.year + diffusion_years
-    effective_year = min(max(int(requested_year), start_year), end_year)
-    return effective_year, start_year, end_year
-
-
-def selected_year_message(requested_year: int, effective_year: int, start_year: int, end_year: int) -> str | None:
-    """Describe a selected-year adjustment for the portal, when one occurred."""
-    if requested_year == effective_year:
-        return None
-    return (
-        f"Year of interest {requested_year} is outside the supported range "
-        f"{start_year}–{end_year}; using {effective_year}."
-    )
 
 
 def _matlab_ecdf_lookup(geomechanics_pressures) -> tuple[np.ndarray, np.ndarray]:

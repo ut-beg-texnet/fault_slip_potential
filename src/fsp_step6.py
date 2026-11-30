@@ -10,29 +10,16 @@ import os
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-import numpy as np
 import pandas as pd
 from datetime import date
-from fsp.io.wells import (
-    preprocess_well_data,
-    normalize_wells_to_well_data,
-    get_date_bounds,
-)
+from fsp.hydrology.scenario import InjectionScenario
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
-from fsp.probabilistic_fsp import (
-    displayed_legacy_fsp,
-    normalize_year_of_interest,
-    selected_year_message,
-)
+from fsp.probabilistic_fsp import displayed_legacy_fsp
 from fsp.io.external_hydrology import (
     available_years,
     external_year_message,
     pressure_rows_for_faults,
     resolve_external_year,
-)
-from fsp.hydrology.pressure_field import (
-    pfieldcalc_all_rates_for_distances,
-    well_fault_distances_m,
 )
 from fsp_run import SUMMARY, FspRun, is_geomechanics_cdf, run_step
 from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
@@ -143,44 +130,20 @@ def _summary_map_field_labels(year_of_interest: int) -> dict:
         "summary_pressure": f"Pressure Change {year_of_interest}",
     }
 
-def _time_series_well_data(well_info, inj_type, end_year, extrapolate_injection_rates):
-    """Build well rate histories that cover every year of the summary time series.
-
-    Each year is evaluated at Dec 31 of the previous year, so the rate history must
-    reach the last analysed year. Truncating at the year of interest instead would
-    carry the last rate step past it and hide post-shut-in pressure diffusion.
-    """
-    return normalize_wells_to_well_data(
-        well_info, inj_type, date(end_year - 1, 12, 31),
-        extrapolate_injection_rates=extrapolate_injection_rates,
-    )
-
-
-def _run_deterministic_hydro_time_series(STRho, well_data_list, fault_df, years_to_analyze):
-    """Re-run deterministic hydrology for all years (used when model_run=0)."""
-    fault_lats = fault_df["Latitude(WGS84)"].values.astype(float)
-    fault_lons = fault_df["Longitude(WGS84)"].values.astype(float)
+def _deterministic_pressure_rows(scenario, fault_df, years, STRho) -> pd.DataFrame:
+    """Deterministic pressure per fault per year (used when model_run=0), rounded to 0.01 psi."""
     fault_ids = fault_df["FaultID"].astype(str).values
-    distance_matrix_m = well_fault_distances_m(well_data_list, fault_lats, fault_lons)
-    rows = []
-
-    for yr in years_to_analyze:
-        cutoff = date(yr - 1, 12, 31)
-        dp = np.zeros(len(fault_ids))
-        for wi, wd in enumerate(well_data_list):
-            if wd.start_date > cutoff or wd.start_year > yr:
-                continue
-            if len(wd.days) == 0:
-                continue
-            eval_days = float((cutoff - wd.start_date).days + 1)
-            dp += pfieldcalc_all_rates_for_distances(
-                distance_matrix_m[wi], STRho, wd.days, wd.rates, eval_days
-            )
-        dp = np.maximum(dp, 0.0)
-        for fi, fid in enumerate(fault_ids):
-            rows.append({"ID": fid, "Pressure": round(float(dp[fi]), 2), "Year": yr})
-
-    return pd.DataFrame(rows)
+    pressures = scenario.fault_pressures(
+        fault_df["Latitude(WGS84)"].values.astype(float),
+        fault_df["Longitude(WGS84)"].values.astype(float),
+        years,
+        STRho,
+    )
+    return pd.DataFrame([
+        {"ID": fid, "Pressure": round(float(pressures[yr][fi]), 2), "Year": yr}
+        for yr in years
+        for fi, fid in enumerate(fault_ids)
+    ])
 
 
 def _run_external_summary(run: FspRun, model: pd.DataFrame, requested_year: int) -> None:
@@ -242,22 +205,13 @@ def _summary(run: FspRun) -> None:
 
     # ---- Load injection wells ----
     inj_df, inj_type = run.injection()
-
-    inj_start_date, inj_end_date = get_date_bounds(inj_df)
-    year_of_interest, start_year, end_year = normalize_year_of_interest(
-        requested_year, inj_start_date, inj_end_date
-    )
+    scenario = InjectionScenario(inj_df, inj_type, run.extrapolate_injection_rates(inj_type))
+    window = scenario.window(requested_year)
+    year_of_interest = window.year
     summary_map_field_labels = _summary_map_field_labels(year_of_interest)
-    year_message = selected_year_message(requested_year, year_of_interest, start_year, end_year)
-    if year_message:
-        run.warn(year_message)
-    years_to_analyze = list(range(start_year, end_year + 1))
-
-    well_info = preprocess_well_data(inj_df, inj_type)
-    extrapolate_injection_rates = run.extrapolate_injection_rates(inj_type)
-    well_data_list = _time_series_well_data(
-        well_info, inj_type, end_year, extrapolate_injection_rates,
-    )
+    if window.message:
+        run.warn(window.message)
+    years_to_analyze = window.years
 
     # ---- Load fault data ----
     fault_df = run.faults()
@@ -277,13 +231,11 @@ def _summary(run: FspRun) -> None:
     # ---- Run pressure time series ----
     report_progress("Calculating pressure over time")
     if model_run == 0:
-        pressure_df = _run_deterministic_hydro_time_series(
-            STRho, well_data_list, fault_df, years_to_analyze
-        )
+        pressure_df = _deterministic_pressure_rows(scenario, fault_df, years_to_analyze, STRho)
     else:
         pressure_samples_df = run_hydrology_mc_time_series(
             run.hydrology_params(),
-            well_data_list,
+            scenario,
             fault_df,
             years_to_analyze,
             result_mode="raw",
@@ -351,7 +303,7 @@ def _summary(run: FspRun) -> None:
         value_min_default=map_config["value_min_default"],
         value_max_default=map_config["value_max_default"],
         field_labels=summary_map_field_labels,
-        well_df=well_info_to_map_df(well_info),
+        well_df=well_info_to_map_df(scenario.well_info),
     )
 
     # Portal CSV not needed; graph artifact covers this output.

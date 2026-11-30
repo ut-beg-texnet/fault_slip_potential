@@ -78,36 +78,3 @@ def pfieldcalc_all_rates_scalar(fault_lon, fault_lat, STRho, days, bpds,
                                float(well_lat), float(well_lon))
     R_m = float(R_km) * 1000.0
     return pressureScenario_Rall_scalar(bpds, days, R_m, STRho, evaluation_days)
-
-
-def compute_fault_pressures(well_data_list, STRho, fault_lats, fault_lons,
-                             evaluation_days, distance_matrix_m=None):
-    """Sum pressure contributions from all wells at each fault centroid.
-
-    Parameters
-    ----------
-    well_data_list : list of WellData
-    STRho : (S, T, rho)
-    fault_lats, fault_lons : arrays of fault centroid coordinates
-    evaluation_days : float — days from first injection to evaluate at
-
-    Returns
-    -------
-    numpy array of total pressure (PSI) per fault
-    """
-    fault_lats = np.asarray(fault_lats, dtype=float)
-    fault_lons = np.asarray(fault_lons, dtype=float)
-    total = np.zeros(len(fault_lats), dtype=float)
-    if distance_matrix_m is None:
-        distance_matrix_m = well_fault_distances_m(
-            well_data_list, fault_lats, fault_lons
-        )
-
-    for wi, wd in enumerate(well_data_list):
-        if len(wd.days) == 0:
-            continue
-        total += pfieldcalc_all_rates_for_distances(
-            distance_matrix_m[wi], STRho, wd.days, wd.rates, evaluation_days
-        )
-
-    return np.maximum(total, 0.0)

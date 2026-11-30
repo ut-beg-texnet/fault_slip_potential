@@ -7,5 +7,4 @@ from .theis import (
 from .pressure_field import (
     pfieldcalc_all_rates,
     pfieldcalc_all_rates_scalar,
-    compute_fault_pressures,
 )

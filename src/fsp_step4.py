@@ -12,12 +12,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import numpy as np
 import pandas as pd
-from datetime import date
 from joblib import Parallel, delayed
-from fsp.hydrology.pressure_field import (
-    pfieldcalc_all_rates_for_distances,
-    well_fault_distances_m,
-)
+from fsp.hydrology.pressure_field import pfieldcalc_all_rates_for_distances
+from fsp.hydrology.scenario import InjectionScenario, evaluation_days
 from fsp.hydrology.theis import pressureScenario_Rall
 from fsp.io.coords import create_projected_spatial_grid, haversine_distance, reformat_pressure_grid_to_heatmap
 from fsp.io.external_hydrology import (
@@ -25,8 +22,6 @@ from fsp.io.external_hydrology import (
     interpolate_fault_pressures,
     interpolated_grid,
 )
-
-from fsp.io.wells import preprocess_well_data, normalize_wells_to_well_data
 from fsp.geomechanics.stress import calculate_absolute_stresses, stress_regime_label
 from fsp.geomechanics.slip import analyze_fault_hydro
 from fsp.geomechanics.mohr import mohr_diagram_hydro_data_to_d3_portal
@@ -62,14 +57,14 @@ def _add_hydrology_run_message(run: FspRun, has_faults: bool, geomechanics_steps
         )
 
 
-def _compute_well_grid_p(wd, grid_lats_flat, grid_lons_flat, grid_shape, STRho, cutoff_date):
-    """Compute the pressure grid contribution for a single well.
+def _compute_well_grid_p(wd, grid_lats_flat, grid_lons_flat, grid_shape, STRho, year):
+    """Compute one well's pressure grid contribution for ``year``.
 
     Defined at module level so joblib (loky backend) can serialise it via cloudpickle.
     References module-level imports ``haversine_distance`` and
     ``pfieldcalc_all_rates_for_distances`` which cloudpickle captures automatically.
     """
-    eval_days = float((cutoff_date - wd.start_date).days + 1)
+    eval_days = evaluation_days(wd, year)
     dist_m = haversine_distance(grid_lats_flat, grid_lons_flat, wd.latitude, wd.longitude) * 1000.0
     return pfieldcalc_all_rates_for_distances(dist_m, STRho, wd.days, wd.rates, eval_days).reshape(grid_shape)
 
@@ -139,7 +134,6 @@ def _deterministic_hydrology(run: FspRun) -> None:
 
     # ---- Aquifer parameters ----
     STRho = run.aquifer().st_rho()
-    year_of_interest = run.requested_year()
 
     # ---- Load faults ----
     fault_df = run.faults()
@@ -150,15 +144,12 @@ def _deterministic_hydrology(run: FspRun) -> None:
     # ---- Load injection wells ----
     report_progress("Loading wells and faults")
     inj_df, inj_type = run.injection()
-
-    cutoff_date = date(year_of_interest - 1, 12, 31)
-
-    well_info = preprocess_well_data(inj_df, inj_type)
-    extrapolate_injection_rates = run.extrapolate_injection_rates(inj_type)
-    well_data_list = normalize_wells_to_well_data(
-        well_info, inj_type, cutoff_date,
-        extrapolate_injection_rates=extrapolate_injection_rates,
-    )
+    scenario = InjectionScenario(inj_df, inj_type, run.extrapolate_injection_rates(inj_type))
+    window = scenario.window(run.requested_year())
+    if window.message:
+        run.warn(window.message)
+    year_of_interest = window.year
+    well_data_list = scenario.wells_at(year_of_interest)
 
     # ---- Compute pressure at each fault ----
     if has_faults:
@@ -172,19 +163,7 @@ def _deterministic_hydrology(run: FspRun) -> None:
 
     if has_faults:
         report_progress("Calculating pressure at faults")
-        fault_distance_m = well_fault_distances_m(well_data_list, fault_lats, fault_lons)
-        active_fault_wells = [(wi, wd) for wi, wd in enumerate(well_data_list) if len(wd.days) > 0]
-        per_well_fault_p = Parallel(n_jobs=-1, backend="loky")(
-            delayed(pfieldcalc_all_rates_for_distances)(
-                fault_distance_m[wi], STRho, wd.days, wd.rates,
-                float((cutoff_date - wd.start_date).days + 1)
-            )
-            for wi, wd in active_fault_wells
-        )
-        dp_faults = np.maximum(
-            np.sum(per_well_fault_p, axis=0) if per_well_fault_p else np.zeros(len(fault_df), dtype=float),
-            0.0,
-        )
+        dp_faults = scenario.fault_pressures(fault_lats, fault_lons, [year_of_interest], STRho)[year_of_interest]
     else:
         dp_faults = np.array([], dtype=float)
 
@@ -209,7 +188,7 @@ def _deterministic_hydrology(run: FspRun) -> None:
     grid_lons_flat = lon_grid.ravel()
     active_grid_wells = [wd for wd in well_data_list if len(wd.days) > 0]
     per_well_grid_pressures = Parallel(n_jobs=-1, backend="loky")(
-        delayed(_compute_well_grid_p)(wd, grid_lats_flat, grid_lons_flat, grid_shape, STRho, cutoff_date)
+        delayed(_compute_well_grid_p)(wd, grid_lats_flat, grid_lons_flat, grid_shape, STRho, year_of_interest)
         for wd in active_grid_wells
     )
     # Sum each well's clipped contribution (matches original per-well np.maximum before accumulation)
@@ -259,8 +238,9 @@ def _deterministic_hydrology(run: FspRun) -> None:
     for wd in well_data_list:
         if len(wd.days) == 0:
             continue
-        eval_days = float((cutoff_date - wd.start_date).days + 1)
-        p_radial = pressureScenario_Rall(wd.rates, wd.days, r_m, STRho, eval_days).astype(float)
+        p_radial = pressureScenario_Rall(
+            wd.rates, wd.days, r_m, STRho, evaluation_days(wd, year_of_interest)
+        ).astype(float)
         radial_dfs.append(pd.DataFrame({
             "ID": wd.well_id,
             "WellID": wd.well_id,

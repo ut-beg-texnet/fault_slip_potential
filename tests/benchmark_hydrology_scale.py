@@ -6,34 +6,34 @@ Run from the repository root:
 import os
 import sys
 import time
-from datetime import date
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from fsp.hydrology.scenario import InjectionScenario
 from fsp.models.hydrology import HydrologyParams
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
 
 
-def _synthetic_wells(n_wells=20):
-    wells = []
+def _synthetic_scenario(n_wells=20):
+    """Monthly injection for 12 years per well, rates varying month to month."""
+    rows = []
     for i in range(n_wells):
         start_year = 2005 + (i % 4)
-        days = np.arange(1.0, 365.0 * 12.0, 30.0)
-        rates = 900.0 + 250.0 * np.sin(np.linspace(0.0, 5.0, len(days))) + i * 12.0
-        wells.append(SimpleNamespace(
-            well_id=f"well-{i + 1}",
-            latitude=30.0 + (i % 5) * 0.08,
-            longitude=-97.0 - (i // 5) * 0.08,
-            start_date=date(start_year, 1, 1),
-            start_year=start_year,
-            days=days,
-            rates=rates,
-        ))
-    return wells
+        for k in range(144):
+            year, month = start_year + k // 12, k % 12 + 1
+            rate_bbl_day = 900.0 + 250.0 * np.sin(5.0 * k / 143.0) + i * 12.0
+            rows.append({
+                "WellID": f"well-{i + 1}",
+                "Latitude(WGS84)": 30.0 + (i % 5) * 0.08,
+                "Longitude(WGS84)": -97.0 - (i // 5) * 0.08,
+                "Year": year,
+                "Month": month,
+                "InjectionRate(bbl/month)": rate_bbl_day * 30.0,
+            })
+    return InjectionScenario(pd.DataFrame(rows), "monthly_fsp")
 
 
 def _synthetic_faults(n_faults=500):
@@ -75,7 +75,7 @@ def main():
     start = time.perf_counter()
     result = run_hydrology_mc_time_series(
         params,
-        _synthetic_wells(),
+        _synthetic_scenario(),
         _synthetic_faults(),
         years,
         result_mode="mean",
