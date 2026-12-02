@@ -16,11 +16,11 @@ from fsp.hydrology.scenario import InjectionScenario
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
 from fsp.probabilistic_fsp import displayed_legacy_fsp
 from fsp.io.external_hydrology import (
-    external_year_message,
     interpolate_fault_pressures,
+    resolve_external_years,
 )
 from fsp_run import PROB_HYDROLOGY, FspRun, run_step
-from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
+from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE, title_for_years
 from graphs.leaflet_map import save_fault_results_map_artifact, well_info_to_map_df
 from graphs.scientific import (
     save_cdf_artifact,
@@ -81,81 +81,150 @@ def _combined_slip_potential_rows(fault_ids, pressure_groups: dict, geo_groups: 
     return rows, probabilities
 
 
-def _run_external_hydrology(run: FspRun, model: pd.DataFrame, requested_year: int) -> None:
+def _pressure_groups(fault_ids, matrix: np.ndarray) -> dict:
+    """{FaultID: pressure samples} from one year's (n_sims, n_faults) matrix (columns in fault order).
+
+    Rows sharing a FaultID pool their samples, as grouping raw rows by ID always did.
+    """
+    groups: dict = {}
+    for column, fid in enumerate(fault_ids):
+        values = np.asarray(matrix[:, column], dtype=float)
+        values = values[np.isfinite(values)]
+        groups[fid] = np.concatenate([groups[fid], values]) if fid in groups else values
+    return groups
+
+
+def _cdf_rows(pressure_groups: dict, year: int) -> list:
+    rows = []
+    for fid, values in pressure_groups.items():
+        cdf = _prob_hydrology_cdf(pd.Series(values, dtype=float))
+        cdf.insert(0, "ID", str(fid))
+        cdf["Year"] = int(year)
+        rows.append(cdf)
+    return rows
+
+
+def _save_cdf(run: FspRun, cdf_df: pd.DataFrame, geo_cdf_df, years, selected_year: int) -> None:
+    title = title_for_years("Probability of Pressure Exceedance", years)
+    if geo_cdf_df is not None:
+        save_probabilistic_hydrology_cdf_artifact(
+            run.helper, STEP, cdf_df, geo_cdf_df,
+            artifact_key="fsp-probabilistic-hydrology-cdf",
+            title=title, display_order=50, selected_year=selected_year,
+        )
+    else:
+        save_cdf_artifact(
+            run.helper, STEP, cdf_df, artifact_key="fsp-probabilistic-hydrology-cdf",
+            title=title, pressure_label="Pressure Change (psi)", probability_label="Exceedance Probability",
+            display_order=50, show_color_tab=False, selected_year=selected_year,
+        )
+
+
+def _fault_result_values(fault_df, pressure_groups_by_year: dict, geo_cdf_df):
+    """Per-year map values: ({field: {year: {FaultID: value}}}, value field)."""
+    fault_ids = fault_df["FaultID"].astype(str)
+    if geo_cdf_df is not None:
+        geo_groups = _geomechanics_pressure_samples_by_fault(geo_cdf_df)
+        values = {}
+        for year, groups in pressure_groups_by_year.items():
+            _, probabilities = _combined_slip_potential_rows(fault_ids, groups, geo_groups, year)
+            values[year] = {fid: float(probabilities.get(fid, 0.0)) for fid in fault_ids}
+        return {"prob_hydro_fsp": values}, "prob_hydro_fsp"
+    values = {
+        year: {
+            fid: (float(np.mean(groups[fid])) if fid in groups and len(groups[fid]) else None)
+            for fid in fault_ids
+        }
+        for year, groups in pressure_groups_by_year.items()
+    }
+    return {"prob_hydro_pressure": values}, "prob_hydro_pressure"
+
+
+def _save_fault_results_map(run: FspRun, fault_df, year_values: dict, field: str, selected_year: int,
+                            *, imported: bool, well_df=None) -> None:
+    years = sorted(next(iter(year_values.values())))
+    faults_with_fsp = fault_df.copy()
+    default_values = year_values[field][selected_year]
+    faults_with_fsp[field] = faults_with_fsp["FaultID"].astype(str).map(default_values)
+    if field == "prob_hydro_fsp":
+        faults_with_fsp[field] = faults_with_fsp[field].fillna(0.0)
+        kind = "FSP"
+        caption = (
+            "Fault slip probability using imported pressure." if imported
+            else "Leaflet map of probabilistic hydrology fault slip probability results."
+        )
+        legend_title = "Imported Hydrology FSP" if imported else "Probabilistic Hydrology FSP"
+        # Color faults green (FSP 0) -> red (FSP 1) on a fixed 0-1 scale, matching the
+        # probabilistic-hydrology CDF graph and the legacy MATLAB stoplight scheme.
+        color_scale, value_min, value_max = FSP_COLOR_SCALE, 0.0, 1.0
+    else:
+        kind = "Pressure"
+        caption = (
+            "Fault pressures interpolated from the external hydrologic model." if imported
+            else "Leaflet map of probabilistic hydrology pressure results. FSP was not computed because geomechanics was skipped."
+        )
+        legend_title = "Imported Pressure (psi)" if imported else "Mean Probabilistic Hydrology Pressure"
+        color_scale, value_min, value_max = SLIP_PRESSURE_COLOR_SCALE, None, None
+        if not imported:
+            faults_with_fsp["prob_hydro_fsp"] = None
+    prefix = "Imported Hydrology" if imported else "Probabilistic Hydrology"
+    # Portal CSV not needed; graph artifact covers this output.
+    # run.save_dataset("faults_with_prob_hydro_fsp", faults_with_fsp)
+    save_fault_results_map_artifact(
+        run.helper, STEP, faults_with_fsp, artifact_key="fsp-probabilistic-hydrology-map",
+        title=title_for_years(f"{prefix} {kind} Map", years), caption=caption, display_order=54,
+        result_fields=[field], color="#be123c", value_column=field, legend_title=legend_title,
+        color_scale=color_scale, value_min_default=value_min, value_max_default=value_max,
+        well_df=well_df, year_values=year_values, selected_year=selected_year,
+    )
+
+
+def _run_external_hydrology(run: FspRun, model: pd.DataFrame, requested_min, requested_max) -> None:
     """Render deterministic imported pressures instead of Monte Carlo results."""
-    helper = run.helper
     fault_df = run.faults()
     if fault_df.empty:
         run.warn("No fault dataset was provided, so external hydrology outputs were skipped.")
         return
 
-    report_progress("Interpolating imported pressure at faults")
-    year_of_interest, pressures = interpolate_fault_pressures(
-        model, requested_year, fault_df["Latitude(WGS84)"], fault_df["Longitude(WGS84)"]
-    )
-    # Uncovered centroids are 0 additional psi (same as Step 4 / summary).
-    pressures = np.where(np.isfinite(pressures), pressures, 0.0)
-    year_message = external_year_message(requested_year, year_of_interest)
+    years, year_message = resolve_external_years(model, requested_min, requested_max)
     if year_message:
         run.warn(year_message)
+    selected_year = years[-1]
 
-    cdf_df = pd.concat([
-        pd.DataFrame({
-            "ID": [str(fid), str(fid)],
-            "slip_pressure": [float(pressure), float(pressure)],
-            "probability": [1.0, 0.0],
-        })
-        for fid, pressure in zip(fault_df["FaultID"], pressures)
-    ], ignore_index=True)
+    report_progress("Interpolating imported pressure at faults")
+    fault_ids = fault_df["FaultID"].astype(str).tolist()
+    pressure_groups_by_year = {}
+    cdf_frames = []
+    for year in years:
+        _, pressures = interpolate_fault_pressures(
+            model, year, fault_df["Latitude(WGS84)"], fault_df["Longitude(WGS84)"]
+        )
+        # Uncovered centroids are 0 additional psi (same as Step 4 / summary).
+        pressures = np.where(np.isfinite(pressures), pressures, 0.0)
+        pressure_groups_by_year[year] = _pressure_groups(fault_ids, np.asarray(pressures, dtype=float)[None, :])
+        cdf_frames.append(pd.DataFrame({
+            "ID": np.repeat(fault_ids, 2),
+            "slip_pressure": np.repeat(pressures.astype(float), 2),
+            "probability": np.tile([1.0, 0.0], len(fault_ids)),
+            "Year": year,
+        }))
+
     geo_cdf_df = run.geomechanics_cdf()
-    if geo_cdf_df is not None:
-        save_probabilistic_hydrology_cdf_artifact(
-            helper, STEP, cdf_df, geo_cdf_df,
-            artifact_key="fsp-probabilistic-hydrology-cdf",
-            title=f"Probability of Pressure Exceedance for {year_of_interest}", display_order=50,
-        )
-    else:
-        save_cdf_artifact(
-            helper, STEP, cdf_df, artifact_key="fsp-probabilistic-hydrology-cdf",
-            title=f"Probability of Pressure Exceedance for {year_of_interest}",
-            pressure_label="Pressure Change (psi)", probability_label="Exceedance Probability",
-            display_order=50, show_color_tab=False,
-        )
+    _save_cdf(run, pd.concat(cdf_frames, ignore_index=True), geo_cdf_df, years, selected_year)
 
-    faults_with_fsp = fault_df.copy()
-    pressure_groups = {str(fid): pd.Series([float(p)]) for fid, p in zip(fault_df["FaultID"], pressures)}
-    if geo_cdf_df is not None:
-        geo_groups = _geomechanics_pressure_samples_by_fault(geo_cdf_df)
-        _, probabilities = _combined_slip_potential_rows(
-            faults_with_fsp["FaultID"].astype(str), pressure_groups, geo_groups, year_of_interest
-        )
-        faults_with_fsp["prob_hydro_fsp"] = faults_with_fsp["FaultID"].astype(str).map(probabilities).fillna(0.0)
-        result_fields, value_column = ["prob_hydro_fsp"], "prob_hydro_fsp"
-        map_title = f"Imported Hydrology FSP Map for {year_of_interest}"
-        map_caption, legend_title, color_scale = "Fault slip probability using imported pressure.", "Imported Hydrology FSP", FSP_COLOR_SCALE
-        value_min, value_max = 0.0, 1.0
-    else:
+    if geo_cdf_df is None:
         run.warn("Geomechanics steps were skipped, so imported-pressure FSP values were not generated.")
-        faults_with_fsp["prob_hydro_pressure"] = pressures
-        result_fields, value_column = ["prob_hydro_pressure"], "prob_hydro_pressure"
-        map_title = f"Imported Hydrology Pressure Map for {year_of_interest}"
-        map_caption, legend_title, color_scale = "Fault pressures interpolated from the external hydrologic model.", "Imported Pressure (psi)", SLIP_PRESSURE_COLOR_SCALE
-        value_min, value_max = None, None
-    save_fault_results_map_artifact(
-        helper, STEP, faults_with_fsp, artifact_key="fsp-probabilistic-hydrology-map",
-        title=map_title, caption=map_caption, display_order=54, result_fields=result_fields,
-        color="#be123c", value_column=value_column, legend_title=legend_title,
-        color_scale=color_scale, value_min_default=value_min, value_max_default=value_max,
-    )
+    year_values, field = _fault_result_values(fault_df, pressure_groups_by_year, geo_cdf_df)
+    _save_fault_results_map(run, fault_df, year_values, field, selected_year, imported=True)
     run.message("External hydrologic model selected; Monte Carlo hydrology was skipped.")
 
 
 def _probabilistic_hydrology(run: FspRun) -> None:
     helper = run.helper
-    requested_year = run.requested_year()
+    requested_min, requested_max = run.requested_year_range()
     external_model = run.external_hydrology()
     if external_model is not None:
-        _run_external_hydrology(run, external_model, requested_year)
+        _run_external_hydrology(run, external_model, requested_min, requested_max)
         run.set_output("model_run", 0)
         return
 
@@ -173,148 +242,65 @@ def _probabilistic_hydrology(run: FspRun) -> None:
     report_progress("Loading wells and faults")
     inj_df, inj_type = run.injection()
     scenario = InjectionScenario(inj_df, inj_type, run.extrapolate_injection_rates(inj_type))
-    window = scenario.window(requested_year)
+    window = scenario.window(requested_min, requested_max)
     if window.message:
         run.warn(window.message)
-    year_of_interest = window.year
+    years = window.selected_years
 
-    # ---- Run MC ----
-    raw_hydro_results_enabled = run.has_param("prob_hydrology_results")
-    report_progress("Running Monte Carlo pressure simulations")
-    mc_results, hydro_sample_inputs = run_hydrology_mc_time_series(
-        hydro_params, scenario, fault_df, window.years,
-        return_sample_inputs=True,
-        result_mode="raw" if raw_hydro_results_enabled else "year_samples",
-        sample_year=year_of_interest,
+    # ---- Run MC for every year of interest ----
+    report_progress(f"Running Monte Carlo pressure simulations for {len(years)} year(s)")
+
+    def mc_progress(year, index, total):
+        if total > 1:
+            report_progress(f"Monte Carlo pressure for {year} ({index + 1}/{total})")
+
+    year_matrices, hydro_sample_inputs = run_hydrology_mc_time_series(
+        hydro_params, scenario, fault_df, years,
+        return_sample_inputs=True, result_mode="year_matrix", progress=mc_progress,
     )
-
     # Portal CSV not needed; graph artifact covers this output.
-    # if raw_hydro_results_enabled:
-    #     run.save_dataset("prob_hydrology_results", mc_results)
     # if run.has_param("prob_hydrology_sample_inputs"):
     #     run.save_dataset("prob_hydrology_sample_inputs", hydro_sample_inputs)
 
     geo_cdf_df = run.geomechanics_cdf()
-    has_geomechanics_cdf = geo_cdf_df is not None
 
+    # The sampled aquifer inputs are the same for every year.
     save_hydrology_input_distribution_histograms_artifact(
         helper,
         STEP,
         hydro_sample_inputs,
         artifact_key="fsp-probabilistic-hydrology-histogram",
-        title=f"Probabilistic Hydrology Histogram for {year_of_interest}",
+        title="Probabilistic Hydrology Histogram",
         display_order=51,
     )
 
-    # ---- Build per-fault CDF data for year of interest ----
-    yr_data = mc_results[mc_results["Year"] == year_of_interest] if year_of_interest in mc_results["Year"].values else mc_results
-    if has_faults:
-        report_progress("Building exceedance curves")
-        cdf_rows = []
-        for fid, fault_pressures in yr_data.groupby(yr_data["ID"].astype(str), sort=False)["Pressure"]:
-            fp = pd.to_numeric(fault_pressures, errors="coerce").dropna()
-            cdf = _prob_hydrology_cdf(fp)
-            cdf.insert(0, "ID", str(fid))
-            cdf_rows.append(cdf)
-
-        if cdf_rows:
-            cdf_df = pd.concat(cdf_rows, ignore_index=True)
-            # Portal CSV not needed; graph artifact covers this output.
-            # run.save_dataset("prob_hydrology_cdf_graph_data", cdf_df)
-            if has_geomechanics_cdf:
-                save_probabilistic_hydrology_cdf_artifact(
-                    helper,
-                    STEP,
-                    cdf_df,
-                    geo_cdf_df,
-                    artifact_key="fsp-probabilistic-hydrology-cdf",
-                    title=f"Probability of Pressure Exceedance for {year_of_interest}",
-                    display_order=50,
-                )
-            else:
-                save_cdf_artifact(
-                    helper,
-                    STEP,
-                    cdf_df,
-                    artifact_key="fsp-probabilistic-hydrology-cdf",
-                    title=f"Probability of Pressure Exceedance for {year_of_interest}",
-                    pressure_label="Pressure Change (psi)",
-                    probability_label="Exceedance Probability",
-                    display_order=50,
-                    show_color_tab=False,
-                )
-
-        report_progress("Calculating fault results")
-        faults_with_fsp = fault_df.copy()
-        pressure_groups = {
-            str(fid): pd.to_numeric(group["Pressure"], errors="coerce").dropna().astype(float)
-            for fid, group in yr_data.groupby(yr_data["ID"].astype(str), sort=False)
-        }
-        if has_geomechanics_cdf:
-            faults_with_fsp["prob_hydro_fsp"] = 0.0
-            geo_groups = _geomechanics_pressure_samples_by_fault(geo_cdf_df)
-            _, probabilities = _combined_slip_potential_rows(
-                faults_with_fsp["FaultID"].astype(str),
-                pressure_groups,
-                geo_groups,
-                year_of_interest,
-            )
-            faults_with_fsp["prob_hydro_fsp"] = (
-                faults_with_fsp["FaultID"].astype(str).map(probabilities).fillna(0.0)
-            )
-            result_fields = ["prob_hydro_fsp"]
-            map_title = f"Probabilistic Hydrology FSP Map for {year_of_interest}"
-            map_caption = "Leaflet map of probabilistic hydrology fault slip probability results."
-            value_column = "prob_hydro_fsp"
-            legend_title = "Probabilistic Hydrology FSP"
-            # Color faults green (FSP 0) -> red (FSP 1) on a fixed 0-1 scale, matching the
-            # probabilistic-hydrology CDF graph and the legacy MATLAB stoplight scheme.
-            map_color_scale = FSP_COLOR_SCALE
-            map_value_min = 0.0
-            map_value_max = 1.0
-        else:
-            run.warn(
-                "Geomechanics steps were skipped for this run, so probabilistic hydrology FSP values were not generated. Pressure results are still available."
-            )
-            pressure_lookup = {
-                fid: float(values.mean()) if len(values) else None
-                for fid, values in pressure_groups.items()
-            }
-            faults_with_fsp["prob_hydro_fsp"] = None
-            faults_with_fsp["prob_hydro_pressure"] = faults_with_fsp["FaultID"].astype(str).map(pressure_lookup)
-            result_fields = ["prob_hydro_pressure"]
-            map_title = f"Probabilistic Hydrology Pressure Map for {year_of_interest}"
-            map_caption = "Leaflet map of probabilistic hydrology pressure results. FSP was not computed because geomechanics was skipped."
-            value_column = "prob_hydro_pressure"
-            legend_title = "Mean Probabilistic Hydrology Pressure"
-            map_color_scale = SLIP_PRESSURE_COLOR_SCALE
-            map_value_min = None
-            map_value_max = None
-
-        # Portal CSV not needed; graph artifact covers this output.
-        # run.save_dataset("faults_with_prob_hydro_fsp", faults_with_fsp)
-        # run.save_dataset("slip_potential_results", pd.DataFrame(slip_rows))
-        save_fault_results_map_artifact(
-            helper,
-            STEP,
-            faults_with_fsp,
-            artifact_key="fsp-probabilistic-hydrology-map",
-            title=map_title,
-            caption=map_caption,
-            display_order=54,
-            result_fields=result_fields,
-            color="#be123c",
-            value_column=value_column,
-            legend_title=legend_title,
-            color_scale=map_color_scale,
-            value_min_default=map_value_min,
-            value_max_default=map_value_max,
-            well_df=well_info_to_map_df(scenario.well_info),
-        )
-    else:
+    if not has_faults:
         run.warn(
             "No fault dataset was provided, so probabilistic hydrology fault pressure and FSP outputs were skipped. Hydrology input distribution outputs are still available."
         )
+        return
+
+    # ---- Per-fault exceedance CDFs for each year ----
+    report_progress("Building exceedance curves")
+    fault_ids = fault_df["FaultID"].astype(str).tolist()
+    pressure_groups_by_year = {year: _pressure_groups(fault_ids, year_matrices[year]) for year in years}
+    cdf_rows = [row for year in years for row in _cdf_rows(pressure_groups_by_year[year], year)]
+    if cdf_rows:
+        # Portal CSV not needed; graph artifact covers this output.
+        # run.save_dataset("prob_hydrology_cdf_graph_data", cdf_df)
+        _save_cdf(run, pd.concat(cdf_rows, ignore_index=True), geo_cdf_df, years, window.year)
+
+    # ---- Per-fault FSP (or mean pressure) for each year ----
+    report_progress("Calculating fault results")
+    if geo_cdf_df is None:
+        run.warn(
+            "Geomechanics steps were skipped for this run, so probabilistic hydrology FSP values were not generated. Pressure results are still available."
+        )
+    year_values, field = _fault_result_values(fault_df, pressure_groups_by_year, geo_cdf_df)
+    _save_fault_results_map(
+        run, fault_df, year_values, field, window.year,
+        imported=False, well_df=well_info_to_map_df(scenario.well_info),
+    )
 
 
 def main():

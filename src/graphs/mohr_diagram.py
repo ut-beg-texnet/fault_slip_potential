@@ -9,11 +9,16 @@ import plotly.graph_objects as go
 from graphs.artifacts import (
     MODERN_FONT_FAMILY,
     SLIP_PRESSURE_COLOR_SCALE,
+    YEAR_COLUMN,
     add_graph_warning,
+    default_year,
     has_columns,
     modern_colorbar,
     remove_step_messages,
     write_plotly_artifact,
+    year_select_css,
+    year_select_html,
+    years_in,
 )
 
 MESSAGE_PREFIX = "Mohr diagram graph was not generated"
@@ -346,8 +351,15 @@ def _mohr_controls_script(
     *,
     selector_faults=None,
     fault_points=None,
+    year_css="",
+    year_html="",
+    year_script="",
 ):
-    """PSI color-range inputs plus optional hydrology fault-selector logic."""
+    """PSI color-range inputs plus optional hydrology fault-selector logic.
+
+    ``year_css`` / ``year_html`` / ``year_script`` are empty for single-year diagrams,
+    which leaves the output byte-identical to the pre-year-dropdown version.
+    """
     selector_json = json.dumps(selector_faults or [], separators=(",", ":"))
     points_json = json.dumps(fault_points or [], separators=(",", ":"))
     has_selector_js = "true" if selector_faults else "false"
@@ -386,10 +398,10 @@ def _mohr_controls_script(
       border: 1px solid #64748b;
       border-radius: 6px;
       font-size: 12px;
-    }}
+    }}{year_css}
   </style>
   <div class="mohr-controls" aria-label="Delta PP to slip PSI color range">
-    <label>Min PSI <input id="mohr-min-psi" type="number" step="any" value="{min_pressure}"></label>
+    {year_html}<label>Min PSI <input id="mohr-min-psi" type="number" step="any" value="{min_pressure}"></label>
     <label>Max PSI <input id="mohr-max-psi" type="number" step="any" value="{max_pressure}"></label>
   </div>
   <script>
@@ -615,10 +627,256 @@ def _mohr_controls_script(
       minInput.addEventListener('change', applyRange);
       maxInput.addEventListener('change', applyRange);
       initializeSelector();
-      initializeMohrAspect();
+      initializeMohrAspect();{year_script}
     }})();
   </script>
 """
+
+
+
+# ---- year dropdown (multi-year hydrology Mohr) -----------------------------------------
+
+# Dark overrides so the shared light year_select_css() matches the Min/Max PSI inputs.
+_YEAR_CONTROL_CSS = """
+    .mohr-controls .year-select-label {
+      color: #f8fafc;
+      font-size: 12px;
+      font-weight: 400;
+      gap: 4px;
+    }
+    .mohr-controls .year-select {
+      font-size: 12px;
+      font-weight: 400;
+      color: #f8fafc;
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid #64748b;
+      padding: 4px 7px;
+    }
+    .mohr-controls .year-select option {
+      color: #f8fafc;
+      background: #0f172a;
+    }
+"""
+
+# Appended inside the controls IIFE, so it shares findPlot/colorRange/faultPoints/etc.
+_YEAR_SCRIPT_TEMPLATE = """
+
+      const yearPayloads = __YEAR_PAYLOADS__;
+      const sharedYearPayload = __SHARED_YEAR_PAYLOAD__;
+      const circleTraceIndices = __CIRCLE_TRACE_INDICES__;
+      const frictionTraceIndex = __FRICTION_TRACE_INDEX__;
+
+      function hasOwn(object, key) {
+        return object !== null && typeof object === 'object' && Object.prototype.hasOwnProperty.call(object, key);
+      }
+
+      function yearPart(payload, key, fallback) {
+        if (hasOwn(payload, key)) return payload[key];
+        if (hasOwn(sharedYearPayload, key)) return sharedYearPayload[key];
+        return fallback;
+      }
+
+      function slotPart(payload, key, slot) {
+        if (hasOwn(payload, key) && hasOwn(payload[key], slot)) return payload[key][slot];
+        if (hasOwn(sharedYearPayload, key) && hasOwn(sharedYearPayload[key], slot)) return sharedYearPayload[key][slot];
+        return [];
+      }
+
+      // Swap one year's data into the existing traces. Fault selection, the PSI colour
+      // range and the zoom (layout.uirevision) are left as the user set them.
+      function setMohrYear(value) {
+        const payload = yearPayloads[String(value)];
+        const plot = findPlot();
+        if (!payload || !plot || typeof Plotly === 'undefined' || !plot.data) return;
+        faultPoints.length = 0;
+        yearPart(payload, 'points', []).forEach(function (point) { faultPoints.push(point); });
+        const swatches = yearPart(payload, 'colors', {});
+        faultItems.forEach(function (item) {
+          item.color = hasOwn(swatches, item.id) ? swatches[item.id] : null;
+        });
+        const range = colorRange();
+        const data = plot.data.map(function (trace) { return Object.assign({}, trace); });
+        circleTraceIndices.forEach(function (traceIndex, slot) {
+          const trace = data[traceIndex];
+          if (!trace) return;
+          trace.x = slotPart(payload, 'cx', slot);
+          trace.y = slotPart(payload, 'cy', slot);
+          const faultId = traceFaultId(trace);
+          if (hasSelector && faultId) trace.visible = selectedFaultIds.has(faultId);
+        });
+        if (frictionTraceIndex >= 0 && data[frictionTraceIndex]) {
+          data[frictionTraceIndex].x = yearPart(payload, 'fx', []);
+          data[frictionTraceIndex].y = yearPart(payload, 'fy', []);
+        }
+        const shown = faultPoints.filter(function (point) {
+          return !hasSelector || selectedFaultIds.has(point.id);
+        });
+        const faultTrace = data[faultTraceIndex];
+        if (faultTrace) {
+          faultTrace.x = shown.map(function (point) { return point.x; });
+          faultTrace.y = shown.map(function (point) { return point.y; });
+          faultTrace.text = shown.map(function (point) { return point.text; });
+          faultTrace.marker = Object.assign({}, faultTrace.marker, {
+            color: shown.map(function (point) { return point.color; }),
+            cmin: range.minValue,
+            cmax: range.maxValue
+          });
+        }
+        const layout = Object.assign({}, plot.layout, {
+          annotations: yearPart(payload, 'annotations', []),
+          datarevision: 'year-' + String(value)
+        });
+        Plotly.react(plot, data, layout);
+        if (hasSelector) populateLegend();
+      }
+
+      window.setMohrYear = setMohrYear;"""
+
+
+def _safe_year(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _frame_for_year(df: pd.DataFrame, year: int) -> pd.DataFrame:
+    """Rows for ``year``; a frame without a Year column (or rows with a blank Year) is shared."""
+    if YEAR_COLUMN not in df.columns:
+        return df
+    years = pd.to_numeric(df[YEAR_COLUMN], errors="coerce")
+    return df[(years == year) | years.isna()]
+
+
+def _script_json(value) -> str:
+    return json.dumps(value, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _rounded(values, digits=3):
+    return [round(float(value), digits) for value in values]
+
+
+def _circle_groups(arcs_df: pd.DataFrame) -> dict:
+    """Ordered {(circle_id, fault_id or None): rows}, one Plotly trace per entry."""
+    groups = {}
+    circle_ids = [value for value in arcs_df["id"].astype(str).unique() if value != "friction_line"]
+    for circle_id in circle_ids:
+        circle_df = arcs_df[arcs_df["id"].astype(str) == circle_id]
+        grouped_circles = (
+            list(circle_df.groupby("fault_id", sort=False))
+            if "fault_id" in circle_df.columns
+            else [(None, circle_df)]
+        )
+        for group_key, circle_group in grouped_circles:
+            # Hydrology arcs are one triad per fault; the fault id lets the selector hide/show them.
+            fault_id = str(group_key) if group_key is not None and pd.notna(group_key) else None
+            groups[(circle_id, fault_id)] = circle_group
+    return groups
+
+
+def _fault_hover_text(fault_df: pd.DataFrame, color_column: str, is_hydrology_mohr: bool) -> list:
+    hover_text = (
+        "Fault: " + fault_df["id"].astype(str)
+        + "<br>σ: " + fault_df["x"].map("{:,.2f}".format) + " psi"
+        + "<br>τ: " + fault_df["y"].map("{:,.2f}".format) + " psi"
+    )
+    if is_hydrology_mohr:
+        hover_text = (
+            hover_text
+            + "<br>Hydrology ΔP applied: " + fault_df["dp"].map("{:,.2f}".format) + " PSI"
+            + "<br>Remaining ΔP to slip: " + fault_df[color_column].map("{:,.2f}".format) + " PSI"
+        )
+    else:
+        hover_text = hover_text + "<br>Delta PP to slip: " + fault_df[color_column].map("{:,.2f}".format) + " PSI"
+    return hover_text.tolist()
+
+
+def _mohr_year_view(arcs_df: pd.DataFrame, fault_df: pd.DataFrame, color_column: str, is_hydrology_mohr: bool) -> dict:
+    """Everything drawn for one year (or for the whole diagram when there are no years)."""
+    circles = _circle_groups(arcs_df)
+    friction = arcs_df[arcs_df["id"].astype(str) == "friction_line"]
+    all_x = []
+    all_y = []
+    for circle_group in circles.values():
+        all_x.extend(circle_group["x"].tolist())
+        all_y.extend(np.maximum(circle_group["y"].to_numpy(), 0.0).tolist())
+    all_x.extend(friction["x"].tolist())
+    all_y.extend(friction["y"].tolist())
+    all_x.extend(fault_df["x"].tolist())
+    all_y.extend(fault_df["y"].tolist())
+    return {
+        "arcs": arcs_df,
+        "circles": circles,
+        "friction": friction,
+        "faults": fault_df,
+        "hover": _fault_hover_text(fault_df, color_column, is_hydrology_mohr),
+        "pressures": fault_df[color_column].astype(float).to_numpy(),
+        "all_x": all_x,
+        "all_y": all_y,
+    }
+
+
+def _mohr_annotations(arcs_df: pd.DataFrame, stress_regime: str, x_upper: float) -> list:
+    annotations = []
+    if stress_regime:
+        annotations.append({
+            "xref": "paper",
+            "yref": "paper",
+            "x": 0.01,
+            "y": 0.98,
+            "text": f"Stress Regime: {stress_regime}",
+            "showarrow": False,
+            "xanchor": "left",
+            "yanchor": "top",
+            "bgcolor": "rgba(15, 23, 42, 0.86)",
+            "bordercolor": "#64748b",
+            "borderwidth": 1,
+            "borderpad": 4,
+            "font": {"size": 12, "color": "#f8fafc"},
+        })
+
+    for label, x_pos in _principal_stress_x_positions(arcs_df, stress_regime).items():
+        if 0 <= x_pos <= x_upper * 1.05:
+            annotations.append({
+                "x": x_pos,
+                "y": 0,
+                "xref": "x",
+                "yref": "y",
+                "text": label,
+                "showarrow": False,
+                "xanchor": "center",
+                "yanchor": "bottom",
+                "bgcolor": "rgba(17, 24, 39, 0.88)",
+                "borderpad": 3,
+                "font": {"size": 13, "color": "#06b6d4", "family": MODERN_FONT_FAMILY},
+            })
+    return annotations
+
+
+def _split_shared_year_parts(per_year: dict, slot_keys=("cx", "cy")):
+    """Move parts identical in every year into one shared payload so they aren't repeated."""
+    years = list(per_year)
+    shared = {}
+    payloads = {str(year): {} for year in years}
+    for key in per_year[years[0]]:
+        values = [per_year[year][key] for year in years]
+        if key in slot_keys:
+            shared_slots = {}
+            for slot in values[0]:
+                slot_values = [value[slot] for value in values]
+                if all(slot_value == slot_values[0] for slot_value in slot_values[1:]):
+                    shared_slots[slot] = slot_values[0]
+                else:
+                    for year, slot_value in zip(years, slot_values):
+                        payloads[str(year)].setdefault(key, {})[slot] = slot_value
+            if shared_slots:
+                shared[key] = shared_slots
+        elif all(value == values[0] for value in values[1:]):
+            shared[key] = values[0]
+        else:
+            for year, value in zip(years, values):
+                payloads[str(year)][key] = value
+    return shared, payloads
 
 
 def save_mohr_diagram_graph_artifact(
@@ -632,8 +890,16 @@ def save_mohr_diagram_graph_artifact(
     title: str = None,
     display_order: int = None,
     stress_regime: str = None,
+    selected_year=None,
 ):
-    """Generate a Plotly Mohr circle diagram and register it with the portal."""
+    """Generate a Plotly Mohr circle diagram and register it with the portal.
+
+    ``arcs_df`` and ``fault_df`` may carry a ``Year`` column (one block per year, as
+    concatenated by step 4); a frame without it is shared by every year. With two or
+    more years the page gets a year dropdown, opening on ``selected_year`` when it is
+    one of them, else the latest year. ``slip_df`` is not drawn (``fault_df`` carries
+    the same values); it is accepted for call-site compatibility.
+    """
     try:
         remove_step_messages(helper, step_index, MESSAGE_PREFIX)
         if not has_columns(arcs_df, ["id", "x", "y"]) or not has_columns(fault_df, ["id", "x", "y"]):
@@ -645,6 +911,15 @@ def save_mohr_diagram_graph_artifact(
         if arcs_df.empty or fault_df.empty:
             add_graph_warning(helper, step_index, f"{MESSAGE_PREFIX} because the Mohr diagram data is empty.")
             return None
+
+        years = sorted(set(years_in(arcs_df)) | set(years_in(fault_df)))
+        multi_year = len(years) >= 2
+        if not multi_year:
+            # 0 or 1 year: render exactly as before the year dropdown existed.
+            if YEAR_COLUMN in arcs_df.columns:
+                arcs_df = arcs_df.drop(columns=[YEAR_COLUMN])
+            if YEAR_COLUMN in fault_df.columns:
+                fault_df = fault_df.drop(columns=[YEAR_COLUMN])
 
         artifact_key, title, display_order = _artifact_key_title(step_index, artifact_key, title, display_order)
         is_hydrology_mohr = "dp" in fault_df.columns and "slip_pressure" in fault_df.columns
@@ -666,43 +941,52 @@ def save_mohr_diagram_graph_artifact(
             and fault_df["id"].astype(str).nunique() >= 2
         )
 
+        if multi_year:
+            year_keys = years
+            current_year = default_year(years, _safe_year(selected_year))
+            views = {
+                year: _mohr_year_view(
+                    _frame_for_year(arcs_df, year), _frame_for_year(fault_df, year), color_column, is_hydrology_mohr
+                )
+                for year in years
+            }
+        else:
+            year_keys = [None]
+            current_year = None
+            views = {None: _mohr_year_view(arcs_df, fault_df, color_column, is_hydrology_mohr)}
+        current = views[current_year]
+
+        # One trace per (circle, fault) seen in any year, so switching years only swaps data.
+        slots = []
+        for year in year_keys:
+            slots.extend(slot for slot in views[year]["circles"] if slot not in slots)
+
         fig = go.Figure()
-        all_x = []
-        all_y = []
         circle_labels = _circle_stress_labels(stress_regime)
-
-        circle_ids = [value for value in arcs_df["id"].astype(str).unique() if value != "friction_line"]
-        for circle_id in circle_ids:
-            circle_df = arcs_df[arcs_df["id"].astype(str) == circle_id]
+        circle_trace_indices = []
+        for slot in slots:
+            circle_id, fault_id = slot
             circle_label = circle_labels.get(circle_id, circle_id.replace("_", " ").title())
-            grouped_circles = (
-                list(circle_df.groupby("fault_id", sort=False))
-                if "fault_id" in circle_df.columns
-                else [(None, circle_df)]
-            )
-            for group_key, circle_group in grouped_circles:
-                all_x.extend(circle_group["x"].tolist())
-                all_y.extend(np.maximum(circle_group["y"].to_numpy(), 0.0).tolist())
-                trace_kwargs = {
-                    "x": circle_group["x"],
-                    "y": circle_group["y"],
-                    "mode": "lines",
-                    "name": circle_label,
-                    "showlegend": False,
-                    "line": {"width": 2.2, "color": "#e5e7eb"},
-                    "hovertemplate": f"{circle_label}<br>σ: %{{x:,.2f}} psi<br>τ: %{{y:,.2f}} psi<extra></extra>",
-                }
-                # Hydrology arcs are one triad per fault; tag them so the selector can hide/show.
-                if group_key is not None and pd.notna(group_key):
-                    fault_id = str(group_key)
-                    trace_kwargs["meta"] = {"fault_id": fault_id}
-                    trace_kwargs["legendgroup"] = fault_id
-                fig.add_trace(go.Scatter(**trace_kwargs))
+            circle_group = current["circles"].get(slot)
+            trace_kwargs = {
+                "x": circle_group["x"] if circle_group is not None else [],
+                "y": circle_group["y"] if circle_group is not None else [],
+                "mode": "lines",
+                "name": circle_label,
+                "showlegend": False,
+                "line": {"width": 2.2, "color": "#e5e7eb"},
+                "hovertemplate": f"{circle_label}<br>σ: %{{x:,.2f}} psi<br>τ: %{{y:,.2f}} psi<extra></extra>",
+            }
+            if fault_id is not None:
+                trace_kwargs["meta"] = {"fault_id": fault_id}
+                trace_kwargs["legendgroup"] = fault_id
+            circle_trace_indices.append(len(fig.data))
+            fig.add_trace(go.Scatter(**trace_kwargs))
 
-        slip_line = arcs_df[arcs_df["id"].astype(str) == "friction_line"]
-        if not slip_line.empty:
-            all_x.extend(slip_line["x"].tolist())
-            all_y.extend(slip_line["y"].tolist())
+        friction_trace_index = -1
+        if any(not views[year]["friction"].empty for year in year_keys):
+            slip_line = current["friction"]
+            friction_trace_index = len(fig.data)
             fig.add_trace(go.Scatter(
                 x=slip_line["x"],
                 y=slip_line["y"],
@@ -712,28 +996,16 @@ def save_mohr_diagram_graph_artifact(
                 hovertemplate="Frictional Slip Line<br>σ: %{x:,.2f} psi<br>τ: %{y:,.2f} psi<extra></extra>",
             ))
 
-        pressures = fault_df[color_column].astype(float).to_numpy()
+        # Colour range and axis extents span every year so years compare on one scale.
+        all_pressures = fault_df[color_column].astype(float).to_numpy()
         cmin = 0.0
-        cmax = float(np.nanmax(pressures)) if len(pressures) else 1.0
+        cmax = float(np.nanmax(all_pressures)) if len(all_pressures) else 1.0
         if cmax <= cmin:
             cmax = cmin + 1.0
 
-        hover_text = (
-            "Fault: " + fault_df["id"].astype(str)
-            + "<br>σ: " + fault_df["x"].map("{:,.2f}".format) + " psi"
-            + "<br>τ: " + fault_df["y"].map("{:,.2f}".format) + " psi"
-        )
-        if is_hydrology_mohr:
-            hover_text = (
-                hover_text
-                + "<br>Hydrology ΔP applied: " + fault_df["dp"].map("{:,.2f}".format) + " PSI"
-                + "<br>Remaining ΔP to slip: " + fault_df[color_column].map("{:,.2f}".format) + " PSI"
-            )
-        else:
-            hover_text = hover_text + "<br>Delta PP to slip: " + fault_df[color_column].map("{:,.2f}".format) + " PSI"
-        hover_text = hover_text.tolist()
-        all_x.extend(fault_df["x"].tolist())
-        all_y.extend(fault_df["y"].tolist())
+        pressures = current["pressures"]
+        hover_text = current["hover"]
+        current_faults = current["faults"]
 
         fig.add_trace(go.Scatter(
             x=[-1.0],
@@ -745,8 +1017,8 @@ def save_mohr_diagram_graph_artifact(
             showlegend=True,
         ))
         fig.add_trace(go.Scatter(
-            x=fault_df["x"],
-            y=fault_df["y"],
+            x=current_faults["x"],
+            y=current_faults["y"],
             mode="markers",
             name="Faults",
             text=hover_text,
@@ -765,43 +1037,11 @@ def save_mohr_diagram_graph_artifact(
         ))
         fault_trace_index = len(fig.data) - 1
 
+        all_x = [value for year in year_keys for value in views[year]["all_x"]]
+        all_y = [value for year in year_keys for value in views[year]["all_y"]]
         x_upper = _range_upper(all_x, 1.05)
         y_upper = _range_upper(all_y, 1.08)
         x_upper = max(x_upper, y_upper * 2.8)
-
-        annotations = []
-        if stress_regime:
-            annotations.append({
-                "xref": "paper",
-                "yref": "paper",
-                "x": 0.01,
-                "y": 0.98,
-                "text": f"Stress Regime: {stress_regime}",
-                "showarrow": False,
-                "xanchor": "left",
-                "yanchor": "top",
-                "bgcolor": "rgba(15, 23, 42, 0.86)",
-                "bordercolor": "#64748b",
-                "borderwidth": 1,
-                "borderpad": 4,
-                "font": {"size": 12, "color": "#f8fafc"},
-            })
-
-        for label, x_pos in _principal_stress_x_positions(arcs_df, stress_regime).items():
-            if 0 <= x_pos <= x_upper * 1.05:
-                annotations.append({
-                    "x": x_pos,
-                    "y": 0,
-                    "xref": "x",
-                    "yref": "y",
-                    "text": label,
-                    "showarrow": False,
-                    "xanchor": "center",
-                    "yanchor": "bottom",
-                    "bgcolor": "rgba(17, 24, 39, 0.88)",
-                    "borderpad": 3,
-                    "font": {"size": 13, "color": "#06b6d4", "family": MODERN_FONT_FAMILY},
-                })
 
         fig.update_layout(
             autosize=True,
@@ -843,7 +1083,7 @@ def save_mohr_diagram_graph_artifact(
                 "bordercolor": "#475569",
                 "borderwidth": 1,
             },
-            annotations=annotations,
+            annotations=_mohr_annotations(current["arcs"], stress_regime, x_upper),
             hovermode="closest",
             paper_bgcolor="#111827",
             plot_bgcolor="#111827",
@@ -856,10 +1096,57 @@ def save_mohr_diagram_graph_artifact(
             else None
         )
         fault_points = (
-            _fault_points_payload(fault_df, hover_text, pressures)
-            if show_fault_selector
+            _fault_points_payload(current_faults, hover_text, pressures)
+            if show_fault_selector or multi_year
             else None
         )
+
+        year_kwargs = {}
+        if multi_year:
+            fig.update_layout(uirevision="mohr-year")
+
+            def year_colors(view):
+                return {
+                    item["id"]: item["color"]
+                    for item in _selector_faults_payload(view["faults"], color_column, cmin, cmax)
+                }
+
+            if selector_faults:
+                # List every fault seen in any year; swatches show the opening year's colour.
+                opening_colors = year_colors(current)
+                for item in selector_faults:
+                    item["color"] = opening_colors.get(item["id"])
+
+            per_year = {}
+            for year in years:
+                view = views[year]
+                per_year[year] = {
+                    "cx": {
+                        index: _rounded(view["circles"][slot]["x"]) if slot in view["circles"] else []
+                        for index, slot in enumerate(slots)
+                    },
+                    "cy": {
+                        index: _rounded(view["circles"][slot]["y"]) if slot in view["circles"] else []
+                        for index, slot in enumerate(slots)
+                    },
+                    "fx": _rounded(view["friction"]["x"]),
+                    "fy": _rounded(view["friction"]["y"]),
+                    "points": _fault_points_payload(view["faults"], view["hover"], view["pressures"]),
+                    "colors": year_colors(view),
+                    "annotations": _mohr_annotations(view["arcs"], stress_regime, x_upper),
+                }
+            shared_payload, year_payloads = _split_shared_year_parts(per_year)
+            year_kwargs = {
+                "year_css": year_select_css() + _YEAR_CONTROL_CSS,
+                "year_html": year_select_html(years, current_year, onchange="setMohrYear(this.value)") + "\n    ",
+                "year_script": (
+                    _YEAR_SCRIPT_TEMPLATE
+                    .replace("__YEAR_PAYLOADS__", _script_json(year_payloads))
+                    .replace("__SHARED_YEAR_PAYLOAD__", _script_json(shared_payload))
+                    .replace("__CIRCLE_TRACE_INDICES__", _script_json(circle_trace_indices))
+                    .replace("__FRICTION_TRACE_INDEX__", str(friction_trace_index))
+                ),
+            }
 
         return write_plotly_artifact(
             helper,
@@ -880,6 +1167,7 @@ def save_mohr_diagram_graph_artifact(
                 y_upper,
                 selector_faults=selector_faults,
                 fault_points=fault_points,
+                **year_kwargs,
             ),
         )
     except Exception as exc:

@@ -31,7 +31,7 @@ from fsp.geomechanics.slip import (
 from fsp.io.wells import preprocess_well_data, normalize_wells_to_well_data
 from fsp.io.coords import create_projected_spatial_grid
 from fsp.models.hydrology import HydrologyParams
-from fsp.hydrology.scenario import InjectionScenario, normalize_year_of_interest, selected_year_message
+from fsp.hydrology.scenario import InjectionScenario, year_window
 from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
 from fsp.probabilistic_fsp import (
     _matlab_ecdf_lookup,
@@ -294,7 +294,7 @@ class TestHydrologyMonteCarloSamples:
         )
         pd.testing.assert_frame_equal(actual, expected)
 
-    def test_year_samples_result_mode_limits_raw_rows(self):
+    def test_year_matrix_result_mode_returns_samples_for_every_year(self):
         params = HydrologyParams(
             aquifer_thickness=100.0,
             porosity=0.1,
@@ -313,18 +313,37 @@ class TestHydrologyMonteCarloSamples:
             "Longitude(WGS84)": [-97.05, -97.1],
         })
 
-        samples_df = run_hydrology_mc_time_series(
+        seen = []
+        matrices = run_hydrology_mc_time_series(
             params,
             scenario,
             faults,
             [2021, 2022],
             n_jobs=1,
-            result_mode="year_samples",
-            sample_year=2022,
+            result_mode="year_matrix",
+            progress=lambda year, index, total: seen.append((index, total)),
         )
+        raw = run_hydrology_mc_time_series(params, scenario, faults, [2021, 2022], n_jobs=1, result_mode="raw")
 
-        assert set(samples_df["Year"]) == {2022}
-        assert len(samples_df) == params.n_iterations * len(faults)
+        assert sorted(matrices) == [2021, 2022]
+        assert all(m.shape == (params.n_iterations, len(faults)) for m in matrices.values())
+        assert seen and seen[0] == (0, 2)
+        # No uncertainty, so every sample is the same; the matrix agrees with the raw rows.
+        for year in (2021, 2022):
+            rows = raw[raw["Year"] == year]
+            for column, fault_id in enumerate(faults["FaultID"]):
+                expected = rows.loc[rows["ID"] == fault_id, "Pressure"].to_numpy()
+                np.testing.assert_allclose(matrices[year][:, column], expected)
+
+    def test_unknown_result_mode_is_rejected(self):
+        params = HydrologyParams(
+            aquifer_thickness=100.0, porosity=0.1, permeability=200.0, fluid_density=1000.0,
+            dynamic_viscosity=8e-4, fluid_compressibility=3.6e-10, rock_compressibility=1.08e-9,
+            plus_minus={}, n_iterations=2,
+        )
+        faults = pd.DataFrame({"FaultID": ["f"], "Latitude(WGS84)": [30.05], "Longitude(WGS84)": [-97.05]})
+        with pytest.raises(ValueError, match="Unknown result_mode"):
+            run_hydrology_mc_time_series(params, _annual_scenario(), faults, [2021], n_jobs=1, result_mode="year_samples")
 
     def test_empty_faults_return_no_pressure_rows_but_keep_sample_inputs(self):
         params = HydrologyParams(
@@ -348,8 +367,7 @@ class TestHydrologyMonteCarloSamples:
             [2021],
             n_jobs=1,
             return_sample_inputs=True,
-            result_mode="year_samples",
-            sample_year=2021,
+            result_mode="raw",
         )
 
         assert list(results_df.columns) == ["SimulationID", "ID", "Pressure", "Year"]
@@ -595,21 +613,19 @@ def test_step5_step6_and_cdf_graph_use_the_same_displayed_fsp():
 def test_selected_year_is_clamped_to_injection_and_diffusion_window(
     requested_year, expected_year, expected_message
 ):
-    effective_year, start_year, end_year = normalize_year_of_interest(
-        requested_year, date(2020, 1, 1), date(2025, 12, 31)
-    )
+    window = year_window(requested_year, requested_year, date(2020, 1, 1), date(2025, 12, 31))
 
-    assert (effective_year, start_year, end_year) == (expected_year, 2020, 2028)
-    message = selected_year_message(requested_year, effective_year, start_year, end_year)
+    assert (window.min_year, window.max_year, window.start_year, window.end_year) == (
+        expected_year, expected_year, 2020, 2028,
+    )
+    message = window.message
     assert (message is not None) is expected_message
     if message:
         assert str(requested_year) in message
         assert str(expected_year) in message
 
 def test_step6_summary_map_labels_use_normalized_analysis_year():
-    adjusted_year, _, _ = normalize_year_of_interest(
-        2018, date(2020, 1, 1), date(2021, 12, 31)
-    )
+    adjusted_year = year_window(2018, 2018, date(2020, 1, 1), date(2021, 12, 31)).year
 
     assert adjusted_year == 2020
     assert _summary_map_field_labels(adjusted_year) == {
@@ -669,13 +685,13 @@ def _shut_in_scenario():
 
 def test_summary_time_series_diffuses_after_shut_in_past_year_of_interest():
     scenario, faults = _shut_in_scenario()
-    window = scenario.window(2021)
+    window = scenario.window(2020, 2021)
     STRho = calcST(100.0, 0.1, 200.0, 1000.0, 8e-4, 9.81, 3.6e-10, 1.08e-9)
     lats, lons = faults["Latitude(WGS84)"], faults["Longitude(WGS84)"]
 
     pressure = scenario.fault_pressures(lats, lons, window.years, STRho)
 
-    # 2023 is evaluated at 2022-12-31, the last injection day; later years only diffuse.
+    # 2023 is evaluated at 2023-01-01, the shut-in instant; later years only diffuse.
     assert pressure[2023][0] > pressure[2024][0] > pressure[2025][0]
 
     # Years up to the year of interest match a rate history truncated there.
@@ -702,7 +718,7 @@ def test_summary_monte_carlo_time_series_diffuses_after_shut_in():
         params,
         scenario,
         faults,
-        scenario.window(2021).years,
+        scenario.window().years,
         n_jobs=1,
         result_mode="mean",
     ).set_index("Year")["Pressure"]

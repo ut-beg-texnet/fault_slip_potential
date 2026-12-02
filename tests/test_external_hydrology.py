@@ -144,3 +144,84 @@ def test_regular_portal_grid_matches_matlab_griddata():
         for fault_id, pressure in zip(faults["FaultID"].astype(str), pressures):
             expected = MATLAB_REGULAR_GRID_PRESSURES[(fault_id, year)]
             assert pressure == pytest.approx(expected, rel=1e-12, abs=1e-9)
+
+
+# ---- Scattered-point path (MATLAB griddata = CGAL Delaunay) ----
+
+from fsp.io.external_hydrology import (  # noqa: E402
+    _as_rectilinear_grid,
+    _interpolate_cgal_delaunay,
+    _interpolate_rectilinear_nw_se,
+    resolve_external_years,
+)
+
+
+def test_cgal_path_reproduces_nw_se_split_on_full_lattice():
+    rng = np.random.default_rng(1)
+    xs, ys = np.array([0, 1.3, 2.1, 3.7, 5.0]), np.array([0, 0.9, 2.5, 3.1])
+    gx, gy = np.meshgrid(xs, ys)
+    points = np.column_stack([gx.ravel(), gy.ravel()])
+    values = rng.normal(size=len(points)) * 50
+    queries = np.column_stack([rng.uniform(0, 5, 500), rng.uniform(0, 3.1, 500)])
+    x_axis, y_axis, grid = _as_rectilinear_grid(points, values)
+
+    np.testing.assert_allclose(
+        _interpolate_cgal_delaunay(points, values, queries),
+        _interpolate_rectilinear_nw_se(x_axis, y_axis, grid, queries),
+        rtol=0, atol=1e-10,
+    )
+
+
+def test_incomplete_lattice_keeps_matlab_nw_se_split():
+    # A 3x2 lattice missing its NE node is no longer a full lattice, so it takes the
+    # scattered path. MATLAB still splits the complete left cell NW-SE; Qhull may not.
+    points = np.array([[0, 0], [1, 0], [2, 0], [0, 1], [1, 1]], dtype=float)
+    values = np.array([0.0, 10.0, 20.0, 40.0, 100.0])   # SW, SE, (far SE), NW, NE
+    result = _interpolate_cgal_delaunay(points, values, np.array([[0.75, 0.75], [0.25, 0.25]]))
+    # (0.75, 0.75) is in triangle NW-NE-SE: 0.25*NW + 0.25*SE + 0.5*NE
+    # (0.25, 0.25) is in triangle SW-SE-NW: 0.5*SW + 0.25*SE + 0.25*NW
+    np.testing.assert_allclose(result, [0.25 * 40 + 0.25 * 10 + 0.5 * 100, 0.25 * 10 + 0.25 * 40], atol=1e-12)
+
+
+def test_scattered_points_match_unique_delaunay_and_nan_outside_hull():
+    from scipy.interpolate import LinearNDInterpolator
+
+    rng = np.random.default_rng(7)
+    points = rng.uniform(0, 10, size=(60, 2))            # general position: one Delaunay triangulation
+    values = rng.uniform(0, 300, size=60)
+    queries = np.vstack([rng.uniform(0, 10, size=(400, 2)), [[-5.0, -5.0], [20.0, 3.0]]])
+    expected = LinearNDInterpolator(points, values)(queries)
+    np.testing.assert_allclose(_interpolate_cgal_delaunay(points, values, queries), expected, atol=1e-9)
+    assert np.isnan(_interpolate_cgal_delaunay(points, values, queries)[-2:]).all()
+
+
+# ---- Upload validation ----
+
+@pytest.mark.parametrize("mutate, message", [
+    (lambda rows: [{k: v for k, v in r.items() if k != "Change in PSI"} for r in rows], "missing required columns"),
+    (lambda rows: rows[:2] + rows[3:], "needs at least three pressure points"),
+    (lambda rows: [{**r, "Year": 2020.5} for r in rows], "whole calendar years"),
+    (lambda rows: [{**r, "Latitude (WGS84)": 95} if i == 0 else r for i, r in enumerate(rows)], "WGS84"),
+    (lambda rows: [{**r, "Change in PSI": ""} if i == 0 else r for i, r in enumerate(rows)], "finite numeric"),
+    (lambda rows: [{**r, "Latitude (WGS84)": 30, "Longitude (WGS84)": -97 + 0.5 * (i % 3)}
+                   for i, r in enumerate(rows)], "collinear"),
+])
+def test_rejects_invalid_uploads(tmp_path, mutate, message):
+    with pytest.raises(ValueError, match=message):
+        load_external_hydrology(_model_file(tmp_path, mutate(_rows())))
+
+
+# ---- Year range ----
+
+def test_resolve_external_years_range_open_ends_and_fallback(tmp_path):
+    model = load_external_hydrology(_model_file(tmp_path, _rows()))   # snapshots 2020, 2022
+
+    assert resolve_external_years(model, None, None) == ([2020, 2022], None)
+    assert resolve_external_years(model, 2021, None) == ([2022], None)
+    assert resolve_external_years(model, None, 2021) == ([2020], None)
+    years, note = resolve_external_years(model, 2021, 2021)
+    assert years == [2022] and "no snapshot in 2021; using 2022" in note
+    years, note = resolve_external_years(model, 2030, 2040)
+    assert years == [2022] and "2030–2040" in note
+    with pytest.raises(ValueError, match="after the maximum"):
+        resolve_external_years(model, 2022, 2020)

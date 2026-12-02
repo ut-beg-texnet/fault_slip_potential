@@ -34,8 +34,11 @@ Checks
       hydrology pressures, vs the MATLAB FSP export (exact, needs FSPvalues).
   H   Python's own end-to-end Monte Carlo FSP over several seeds vs the MATLAB FSP
       export (statistical: is MATLAB inside Python's run-to-run noise?).
+  X   External hydrologic model (user-supplied pressure model instead of wells): Python
+      interpolation, coverage and FSP vs saved MATLAB R2012b results, run once per
+      regression (external_hydrology_regression.py).
 
-A, B1, B2 and G gate the exit code. I, C, D, E, F and H are reported but never fail the run.
+A, B1, B2, G and X gate the exit code. I, C, D, E, F and H are reported but never fail the run.
 
 Usage (from the repository root):
     .\\fsp_python_14_venv\\Scripts\\python.exe regression_testing\\run_fsp_matlab_regression.py
@@ -580,7 +583,7 @@ def build_python_inputs(c: MatlabCase, proj: Projector, out_dir: Path, inputs_di
     wells_df = load_injection_wells(str(wells_csv), data_type)
     scenario = InjectionScenario(wells_df, data_type, c.extrapolate)
     bounds = (scenario.start_date, scenario.end_date)
-    year = scenario.window(c.year).year
+    year = scenario.window(c.year, c.year).year
     if year != c.year:
         last_row = datenum_to_date(max(float(s[-1, 0]) for s in c.matlab_schedules))
         c.notes.append(
@@ -654,8 +657,9 @@ def _matlab_well_index(c: MatlabCase, py_wells) -> list[int]:
 def check_a_schedule(c: MatlabCase, py: PythonInputs, max_days_per_well: int) -> dict:
     """Python well loader vs MATLAB's saved per-well schedule, day by day.
 
-    Passes when no well differs on more than ``max_days_per_well`` days (default 1: the
-    tools put an annual well's last injection day one day apart).
+    Passes when no well differs on more than ``max_days_per_well`` days (default 0). Days
+    are compared through the last history day, Dec 31 of Y-1; ``py.cutoff`` is the Jan 1
+    evaluation instant.
     """
     idx = _matlab_well_index(c, py.wells)
     eval_matlab = date(c.year, 1, 1)
@@ -664,7 +668,7 @@ def check_a_schedule(c: MatlabCase, py: PythonInputs, max_days_per_well: int) ->
         m_dates, m_rates = matlab_step_schedule(c.matlab_schedules[idx[wi]])
         p_dates, p_rates = python_step_schedule(wd)
         first = min(m_dates[0], p_dates[0])
-        last = py.cutoff
+        last = py.cutoff - timedelta(days=1)
         m_daily = daily_rates(m_dates, m_rates, first, last)
         p_daily = daily_rates(p_dates, p_rates, first, last)
         diff = p_daily - m_daily
@@ -688,7 +692,7 @@ def check_a_schedule(c: MatlabCase, py: PythonInputs, max_days_per_well: int) ->
         series.append({"well": wd.well_id, "first": first, "matlab": m_daily, "python": p_daily})
     days_bad = sum(r["days_differing"] for r in rows)
     # Evaluation instant, measured in days after first injection. Python's Theis evaluates
-    # at eval_days = (cutoff - start).days + 1 with day 1 = start, i.e. (cutoff - start)
+    # at eval_days = (Jan 1 Y - start).days + 1 with day 1 = start, i.e. (Jan 1 Y - start)
     # days after injection began. MATLAB's instant is the one Check B1 infers.
     start = py.wells[0].start_date
     worst_well = max((r["days_differing"] for r in rows), default=0)
@@ -1718,8 +1722,8 @@ def write_summary_md(results: list, args, path: Path, overall: str):
         "A spread near zero means the whole residual is one constant factor, independent of distance and time. "
         "Legacy MATLAB converts Pa → bar with ×1e-5 (`pfront.m`) and bar → psi with ×14.5 (`hydro1D.m`), i.e. "
         "×1.45e-4; Python uses 1/6894.76 = 1.450377e-4. That gives a ratio of "
-        f"{(1 / 6894.76) / 1.45e-4:.7f}. MATLAB also evaluates at Jan 1 of the year of interest "
-        "(`pfront.m`), Python at Dec 31 of the year before.",
+        f"{(1 / 6894.76) / 1.45e-4:.7f}. Both tools evaluate at Jan 1 of the year of interest "
+        "(`pfront.m`).",
         "",
     ]
     for r in results:
@@ -1941,11 +1945,15 @@ def parse_args(argv=None):
     p.add_argument("--kernel-atol", type=float, default=0.01, help="B1/B2 absolute pressure tolerance, psi")
     p.add_argument("--geometry-rtol", type=float, default=0.05,
                    help="C warns above this relative pressure difference (0.05 = 5%%)")
-    p.add_argument("--schedule-days", type=int, default=1,
+    p.add_argument("--schedule-days", type=int, default=0,
                    help="A passes when no well's daily injection rate differs on more than this many days")
     p.add_argument("--fsp-tol", type=float, default=0.01,
                    help="G passes when every displayed FSP is within this of MATLAB's")
     p.add_argument("--no-plots", action="store_true")
+    p.add_argument("--skip-external", action="store_true",
+                   help="skip check X (external hydrologic model)")
+    p.add_argument("--regenerate-external", action="store_true",
+                   help="re-run MATLAB R2012b for check X's reference results before comparing (needs MATLAB)")
     return p.parse_args(argv)
 
 
@@ -1992,7 +2000,23 @@ def main(argv=None) -> int:
             errors.append({"file": str(path), "error": f"{type(exc).__name__}: {exc}"})
             print(f"  ERROR {path.name}: {exc}", file=sys.stderr)
 
-    overall = "PASS" if results and not errors and all(r["passed"] for r in results) else "FAIL"
+    external = None
+    if not args.skip_external:
+        import external_hydrology_regression as xh
+
+        try:
+            if args.regenerate_external:
+                xh.write_matlab_inputs()
+                xh.run_matlab()
+            external = xh.run_check(args.out / "external_hydrology", plt, fsp_tol=args.fsp_tol,
+                                    rtol=args.kernel_rtol, atol=args.kernel_atol)
+            print(f"  Check X (external hydrologic model): {'PASS' if external['passed'] else 'FAIL'}")
+        except Exception as exc:  # a broken check X fails the run but not the other checks
+            errors.append({"file": "external hydrology (check X)", "error": f"{type(exc).__name__}: {exc}"})
+            print(f"  ERROR check X: {exc}", file=sys.stderr)
+
+    overall = "PASS" if (results and not errors and all(r["passed"] for r in results)
+                         and (external is None or external["passed"])) else "FAIL"
     summary_dir = args.out / "summary"
     summary_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -2001,10 +2025,14 @@ def main(argv=None) -> int:
         "settings": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         "input_notes": INPUT_NOTES, "errors": errors,
         "cases": [{k: v for k, v in r.items() if k != "_plot"} for r in results],
+        "external_hydrology": external,
     }
     (summary_dir / "summary.json").write_text(json.dumps(payload, indent=2, default=_json_default), encoding="utf-8")
     if results:
         write_summary_md(results, args, summary_dir / "summary.md", overall)
+        if external is not None:
+            with (summary_dir / "summary.md").open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(xh.summary_markdown(external)) + "\n")
         if plt is not None:
             pres = args.out / "presentation"
             pres.mkdir(parents=True, exist_ok=True)

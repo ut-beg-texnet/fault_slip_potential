@@ -181,12 +181,36 @@ def test_deterministic_geomechanics_is_empty_when_step_2_was_skipped(tmp_path):
 
 # ---- parameters ------------------------------------------------------------------
 
-def test_requested_year_uses_own_alias_then_earlier_steps(tmp_path):
-    session = Session(tmp_path).param(DET_HYDROLOGY, "year_of_interest", "2024", FLOAT)
-    assert session.run(SUMMARY).requested_year() == 2024
+@pytest.mark.parametrize("step, suffix", [
+    (DET_HYDROLOGY, ""),
+    (PROB_HYDROLOGY, ""),
+    (SUMMARY, "_summary"),
+])
+def test_requested_year_range_reads_own_step(tmp_path, step, suffix):
+    session = (
+        Session(tmp_path)
+        .param(step, f"min_year_of_interest{suffix}", "2025", FLOAT)
+        .param(step, f"max_year_of_interest{suffix}", "2030", FLOAT)
+    )
+    assert session.run(step).requested_year_range() == (2025, 2030)
 
-    session.param(SUMMARY, "year_of_interest_summary", "2030", FLOAT)
-    assert session.run(SUMMARY).requested_year() == 2030
+
+def test_blank_or_missing_years_are_none_never_an_earlier_steps_years(tmp_path):
+    session = (
+        Session(tmp_path)
+        .param(DET_HYDROLOGY, "min_year_of_interest", "2020", FLOAT)
+        .param(DET_HYDROLOGY, "max_year_of_interest", "2024", FLOAT)
+        .param(PROB_HYDROLOGY, "min_year_of_interest", "", FLOAT)
+        .param(PROB_HYDROLOGY, "max_year_of_interest", "2028", FLOAT)
+    )
+    assert session.run(PROB_HYDROLOGY).requested_year_range() == (None, 2028)
+    assert session.run(SUMMARY).requested_year_range() == (None, None)
+
+
+def test_a_fractional_year_is_rejected(tmp_path):
+    session = Session(tmp_path).param(DET_HYDROLOGY, "min_year_of_interest", "2020.5", FLOAT)
+    with pytest.raises(ValueError, match="not a whole year"):
+        session.run(DET_HYDROLOGY).requested_year_range()
 
 
 def test_model_run_is_deterministic_when_step_5_was_skipped(tmp_path):

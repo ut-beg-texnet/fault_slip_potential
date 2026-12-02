@@ -234,3 +234,17 @@ class TestNonMonthlyFormatsIgnoreExtrapolate:
         assert well.rates[0] == pytest.approx(1000.0)
         assert well.rates[-1] == pytest.approx(0.0)
         assert well.end_date == date(2018, 12, 31)
+
+    def test_annual_well_injects_through_dec_31_and_shuts_in_on_jan_1_of_end_year(self):
+        # MATLAB (SpreadsheetStrings2WellData/pfront.m) injects through the last day of
+        # EndYear-1 and drops to 0 on Jan 1 of EndYear.
+        frame = pd.DataFrame([{
+            "WellID": "W1", "Latitude(WGS84)": 31.0, "Longitude(WGS84)": -103.0,
+            "StartYear": 2018, "EndYear": 2019, "InjectionRate(bbl/day)": 1000.0,
+        }])
+        well = normalize_wells_to_well_data(
+            preprocess_well_data(frame, "annual_fsp"), "annual_fsp", date(2020, 12, 31),
+        )[0]
+        # Day 1 = 2018-01-01, so 2019-01-01 is day 366.
+        assert well.days.tolist() == [1.0, 366.0]
+        assert well.rates.tolist() == [1000.0, 0.0]

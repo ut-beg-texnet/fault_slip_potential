@@ -1,9 +1,11 @@
 """Leaflet map artifact helpers for FSP portal output."""
 import json
+import operator
 import os
 import struct
 import zlib
-from typing import Iterable, Optional
+from collections.abc import Mapping
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 import pandas as pd
@@ -44,6 +46,9 @@ DETERMINISTIC_GEOMECHANICS_FIELD_LABELS = {
     "coulomb_failure_function": "Coulomb Failure Function",
     "shear_capacity_utilization": "Shear Capacity Utilization",
 }
+
+# Colour for a fault with no value in the selected year, so a blank doesn't read as FSP 0.
+YEAR_SELECTOR_MISSING_COLOR = "#9ca3af"
 
 INITIAL_FAULT_POPUP_FIELDS = [
     "FaultID",
@@ -188,6 +193,144 @@ def _numeric_range(df: pd.DataFrame, column: str):
     return min_value, max_value
 
 
+def _numeric_range_across(df: pd.DataFrame, columns: Iterable[str]):
+    """Like _numeric_range, but over the pooled values of several columns."""
+    if df is None or df.empty:
+        return None, None
+    columns = [column for column in dict.fromkeys(columns) if column and column in df.columns]
+    if not columns:
+        return None, None
+    values = pd.concat([pd.to_numeric(df[column], errors="coerce") for column in columns], ignore_index=True).dropna()
+    if values.empty:
+        return None, None
+    min_value = float(values.min())
+    max_value = float(values.max())
+    if min_value == max_value:
+        min_value -= 1.0
+        max_value += 1.0
+    return min_value, max_value
+
+
+def _coerce_year(year) -> int:
+    if isinstance(year, bool):
+        raise TypeError(f"invalid year {year!r} in year_values")
+    try:
+        return operator.index(year)
+    except TypeError:
+        pass
+    text = str(year).strip()
+    if not text.lstrip("-").isdigit():
+        raise ValueError(f"invalid year {year!r} in year_values")
+    return int(text)
+
+
+def _coerce_year_value(value) -> float:
+    if value is None:
+        return np.nan
+    if isinstance(value, bool):
+        raise TypeError(f"invalid value {value!r} in year_values")
+    return float(value)
+
+
+def _normalize_year_values(year_values) -> dict:
+    """Validate year_values into {field: {year(int): {FaultID(str): float}}}; raise on malformed input."""
+    if not isinstance(year_values, Mapping):
+        raise TypeError("year_values must be a mapping of field -> {year: {FaultID: value}}")
+    normalized = {}
+    for field, by_year in year_values.items():
+        if not isinstance(field, str) or not field:
+            raise TypeError(f"invalid field name {field!r} in year_values")
+        if not isinstance(by_year, Mapping):
+            raise TypeError(f"year_values[{field!r}] must be a mapping of year -> {{FaultID: value}}")
+        field_years = {}
+        for year, by_fault in by_year.items():
+            if not isinstance(by_fault, Mapping):
+                raise TypeError(f"year_values[{field!r}][{year!r}] must be a mapping of FaultID -> value")
+            field_years[_coerce_year(year)] = {
+                str(fault_id): _coerce_year_value(value) for fault_id, value in by_fault.items()
+            }
+        normalized[field] = field_years
+    return normalized
+
+
+def _apply_year_values(
+    df: pd.DataFrame,
+    fault_id_col: Optional[str],
+    year_values,
+    selected_year=None,
+    year_field_labels: Optional[Callable[[int], dict]] = None,
+    *,
+    warn: Optional[Callable[[str], None]] = None,
+):
+    """Add per-year value columns to the fault results frame.
+
+    Returns ``(df, value_selector, extra_columns)``. With zero or one year the plain
+    columns are filled with that year's values (when given) and there is no selector
+    and no extra column, so the manifest matches a single-year map. With two or more
+    years each field gets ``{field}_{year}`` columns, the plain column holds the
+    selected year (default: the latest), and ``value_selector`` is the manifest
+    ``valueSelector`` block. Raises on malformed input; the caller turns that into a
+    graph warning.
+    """
+    if year_values is None:
+        return df, None, []
+    normalized = _normalize_year_values(year_values)
+    years = sorted({year for by_year in normalized.values() for year in by_year})
+    if not years:
+        return df, None, []
+    if not fault_id_col or fault_id_col not in df.columns:
+        raise ValueError("year_values need a FaultID column in the fault results")
+
+    default_year = years[-1]
+    if selected_year is not None:
+        try:
+            requested_year = _coerce_year(selected_year)
+        except (TypeError, ValueError):
+            requested_year = None
+        if requested_year in years:
+            default_year = requested_year
+        elif warn is not None:
+            warn(f"selected year {selected_year} has no values; showing {default_year} instead.")
+
+    df = df.copy()
+    fault_ids = df[fault_id_col].astype(str)
+
+    def mapped(field: str, year: int) -> pd.Series:
+        return fault_ids.map(normalized[field].get(year, {})).astype(float)
+
+    if len(years) == 1:
+        for field in normalized:
+            df[field] = mapped(field, default_year)
+        return df, None, []
+
+    extra_columns = []
+    for field in normalized:
+        for year in years:
+            column = f"{field}_{year}"
+            df[column] = mapped(field, year)
+            extra_columns.append(column)
+        df[field] = df[f"{field}_{default_year}"]
+
+    options = []
+    for year in years:
+        option = {
+            "value": str(year),
+            "label": str(year),
+            "fields": {field: f"{field}_{year}" for field in normalized},
+        }
+        if year_field_labels is not None:
+            option["fieldLabels"] = {str(key): str(label) for key, label in dict(year_field_labels(year)).items()}
+        options.append(option)
+    value_selector = {
+        "version": 1,
+        "key": "year",
+        "title": "Year",
+        "defaultValue": str(default_year),
+        "options": options,
+    }
+    return df, value_selector, extra_columns
+
+
 def _with_fault_wkt(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty or "wkt" in df.columns:
         return df
@@ -206,10 +349,14 @@ def _style_with_value_scale(
     value_min_default: Optional[float] = None,
     value_max_default: Optional[float] = None,
     color_scale=SLIP_PRESSURE_COLOR_SCALE,
+    range_columns: Optional[Iterable[str]] = None,
+    missing_color: Optional[str] = None,
 ):
     if not value_column or value_column not in df.columns:
         return style
-    min_value, max_value = _numeric_range(df, value_column)
+    # One global range across the plain column and its per-year columns, so the colours
+    # mean the same thing whichever year the viewer selects.
+    min_value, max_value = _numeric_range_across(df, [value_column] + list(range_columns or []))
     if min_value is None or max_value is None:
         return style
     if value_min_default is not None:
@@ -227,6 +374,8 @@ def _style_with_value_scale(
         "maxValue": max_value,
         "allowUserRange": True,
     })
+    if missing_color:
+        scaled_style["missingColor"] = missing_color
     return scaled_style
 
 
@@ -391,12 +540,19 @@ def _point_layer(
     value_max_default: Optional[float] = None,
     color_scale=SLIP_PRESSURE_COLOR_SCALE,
     field_labels: Optional[dict] = None,
+    extra_property_fields: Optional[Iterable[str]] = None,
+    range_columns: Optional[Iterable[str]] = None,
+    missing_color: Optional[str] = None,
 ):
     required = [latitude_column, longitude_column]
     if not has_columns(df, required):
         return None, None
     popup_fields = [field for field in popup_fields if field in df.columns]
-    property_fields = list(dict.fromkeys(popup_fields + ([value_column] if value_column in df.columns else [])))
+    property_fields = list(dict.fromkeys(
+        popup_fields +
+        ([value_column] if value_column in df.columns else []) +
+        [field for field in (extra_property_fields or []) if field in df.columns]
+    ))
     columns = list(dict.fromkeys(required + property_fields))
     path = _write_layer_csv(helper, key, df, columns)
     style = _style_with_value_scale(
@@ -407,6 +563,8 @@ def _point_layer(
         value_min_default=value_min_default,
         value_max_default=value_max_default,
         color_scale=color_scale,
+        range_columns=range_columns,
+        missing_color=missing_color,
     )
     return {
         "key": key,
@@ -447,11 +605,18 @@ def _wkt_layer(
     value_max_default: Optional[float] = None,
     color_scale=SLIP_PRESSURE_COLOR_SCALE,
     field_labels: Optional[dict] = None,
+    extra_property_fields: Optional[Iterable[str]] = None,
+    range_columns: Optional[Iterable[str]] = None,
+    missing_color: Optional[str] = None,
 ):
     if not has_columns(df, [wkt_column]):
         return None
     popup_fields = [field for field in popup_fields if field in df.columns]
-    property_fields = list(dict.fromkeys(popup_fields + ([value_column] if value_column in df.columns else [])))
+    property_fields = list(dict.fromkeys(
+        popup_fields +
+        ([value_column] if value_column in df.columns else []) +
+        [field for field in (extra_property_fields or []) if field in df.columns]
+    ))
     columns = list(dict.fromkeys([wkt_column] + property_fields))
     path = _write_layer_csv(helper, key, df, columns)
     style = _style_with_value_scale(
@@ -462,6 +627,8 @@ def _wkt_layer(
         value_min_default=value_min_default,
         value_max_default=value_max_default,
         color_scale=color_scale,
+        range_columns=range_columns,
+        missing_color=missing_color,
     )
     return {
         "key": key,
@@ -548,6 +715,7 @@ def write_leaflet_map_artifact(
     layers: list,
     bounds_list: Optional[list] = None,
     filter_groups: Optional[list] = None,
+    value_selector: Optional[dict] = None,
 ) -> Optional[str]:
     layers = [layer for layer in layers if layer]
     if not layers:
@@ -572,6 +740,9 @@ def write_leaflet_map_artifact(
             "version": 1,
             "groups": filter_groups,
         }
+
+    if value_selector:
+        manifest["valueSelector"] = value_selector
 
     bounds = _merge_bounds(bounds_list or [])
     if bounds:
@@ -661,11 +832,41 @@ def save_fault_results_map_artifact(
     well_df: Optional[pd.DataFrame] = None,
     extra_layers: Optional[list] = None,
     field_labels: Optional[dict] = None,
+    year_values: Optional[dict] = None,
+    selected_year: Optional[int] = None,
+    year_field_labels: Optional[Callable[[int], dict]] = None,
 ):
+    """Write the fault results leaflet map.
+
+    ``year_values`` (``{field: {year: {FaultID: value}}}``) adds a year selector to the
+    map when it holds two or more years; see ``_apply_year_values``.
+    """
     prefix = f"{title} map was not generated"
+    year_prefix = f"{title} map: selected year"
     try:
         remove_step_messages(helper, step_index, prefix)
+        remove_step_messages(helper, step_index, year_prefix)
         df = _with_fault_wkt(df)
+        fault_id_col = _first_existing_column(df, ["FaultID", "ID", "id"])
+        df, value_selector, year_columns = _apply_year_values(
+            df,
+            fault_id_col,
+            year_values,
+            selected_year,
+            year_field_labels,
+            warn=lambda message: add_graph_warning(helper, step_index, f"{title} map: {message}"),
+        )
+        year_layer_kwargs = {}
+        if value_selector:
+            year_layer_kwargs = {
+                "extra_property_fields": year_columns,
+                "range_columns": [
+                    option["fields"][value_column]
+                    for option in value_selector["options"]
+                    if value_column in option["fields"]
+                ],
+                "missing_color": YEAR_SELECTOR_MISSING_COLOR,
+            }
         popup_fields = list(dict.fromkeys(
             [field for field in INITIAL_FAULT_POPUP_FIELDS if field in df.columns] +
             [field for field in result_fields if field in df.columns]
@@ -684,7 +885,6 @@ def save_fault_results_map_artifact(
         }
         layer = None
         bounds = None
-        fault_id_col = _first_existing_column(df, ["FaultID", "ID", "id"])
         if "wkt" in df.columns:
             layer = _wkt_layer(
                 helper,
@@ -700,6 +900,7 @@ def save_fault_results_map_artifact(
                 value_max_default=value_max_default,
                 color_scale=color_scale,
                 field_labels=field_labels,
+                **year_layer_kwargs,
             )
             bounds = _numeric_bounds(df, "Latitude(WGS84)", "Longitude(WGS84)")
         else:
@@ -718,6 +919,7 @@ def save_fault_results_map_artifact(
                 value_max_default=value_max_default,
                 color_scale=color_scale,
                 field_labels=field_labels,
+                **year_layer_kwargs,
             )
 
         if layer is None:
@@ -744,6 +946,7 @@ def save_fault_results_map_artifact(
                 value_max_default=value_max_default,
                 color_scale=color_scale,
                 field_labels=field_labels,
+                **year_layer_kwargs,
             )
             midpoint_layer = _suppress_layer_legend(midpoint_layer)
             midpoint_layer = _add_filter_metadata(midpoint_layer, "fault-results", is_all=True)
@@ -771,6 +974,7 @@ def save_fault_results_map_artifact(
                         value_max_default=value_max_default,
                         color_scale=color_scale,
                         field_labels=field_labels,
+                        **year_layer_kwargs,
                     )
                 else:
                     single_layer, _ = _point_layer(
@@ -789,6 +993,7 @@ def save_fault_results_map_artifact(
                         value_max_default=value_max_default,
                         color_scale=color_scale,
                         field_labels=field_labels,
+                        **year_layer_kwargs,
                     )
                 single_layer = _suppress_layer_legend(single_layer)
                 single_layer = _add_filter_metadata(single_layer, "fault-results", item_index)
@@ -812,6 +1017,7 @@ def save_fault_results_map_artifact(
                         value_max_default=value_max_default,
                         color_scale=color_scale,
                         field_labels=field_labels,
+                        **year_layer_kwargs,
                     )
                     single_midpoint_layer = _suppress_layer_legend(single_midpoint_layer)
                     single_midpoint_layer = _add_filter_metadata(single_midpoint_layer, "fault-results", item_index)
@@ -881,6 +1087,7 @@ def save_fault_results_map_artifact(
             layers=layers,
             bounds_list=bounds_list,
             filter_groups=filter_groups,
+            value_selector=value_selector,
         )
     except Exception as exc:
         add_graph_warning(helper, step_index, f"{prefix}: {exc}")

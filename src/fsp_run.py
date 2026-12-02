@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
-from datetime import date
 
 import pandas as pd
 
@@ -67,10 +66,12 @@ _GEOMECHANICS_CDF_ALIASES = {
     PROB_HYDROLOGY: ("prob_geomechanics_cdf_graph_data_prob_hydro",),
     SUMMARY: ("prob_geomechanics_cdf_graph_data_summary",),
 }
-_YEAR_ALIASES = {
-    DET_HYDROLOGY: ("year_of_interest",),
-    PROB_HYDROLOGY: ("year_of_interest",),
-    SUMMARY: ("year_of_interest_summary",),
+# Each hydrology step's own (min, max) year-of-interest range; there is no fallback to
+# other steps' years.
+_YEAR_RANGE_PARAMS = {
+    DET_HYDROLOGY: ("min_year_of_interest", "max_year_of_interest"),
+    PROB_HYDROLOGY: ("min_year_of_interest", "max_year_of_interest"),
+    SUMMARY: ("min_year_of_interest_summary", "max_year_of_interest_summary"),
 }
 _STRESS_INPUT_NAMES = (
     "reference_depth", "vertical_stress", "min_horizontal_stress", "max_horizontal_stress",
@@ -94,6 +95,19 @@ def injection_data_type(param_name: str) -> str:
     if "monthly" in param_name:
         return "monthly_fsp"
     return "injection_tool_data"
+
+
+def _optional_year(value) -> int | None:
+    """A portal year value as an int; None when blank. Rejects non-whole numbers."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"Year of interest {value!r} is not a year.") from None
+    if not number.is_integer():
+        raise ValueError(f"Year of interest {value!r} is not a whole year.")
+    return int(number)
 
 
 def is_geomechanics_cdf(df: pd.DataFrame | None) -> bool:
@@ -171,13 +185,6 @@ class FspRun:
             order.extend((step, name) for name in aliases[step])
         return order
 
-    def _first_value(self, aliases: dict):
-        for step, name in self._lookup_order(aliases):
-            value = self.param(name, step)
-            if value is not None:
-                return value
-        return None
-
     def _first_dataset(self, aliases: dict) -> tuple[str, str] | None:
         """(path, parameter name) of the first dataset found."""
         for step, name in self._lookup_order(aliases):
@@ -234,10 +241,13 @@ class FspRun:
         return load_external_hydrology_from_step1(self.helper, LOAD_INPUTS)
 
     # ---- shared parameters ---------------------------------------------------------
-    def requested_year(self) -> int:
-        """The year of interest the user asked for (not yet clamped); this year when unset."""
-        value = self._first_value(_YEAR_ALIASES)
-        return int(value or date.today().year)
+    def requested_year_range(self) -> tuple[int | None, int | None]:
+        """This step's (min, max) years of interest as entered, not yet clamped; None when blank.
+
+        ``InjectionScenario.window`` turns a blank end into the edge of the injection window.
+        A blank year never falls back to another step's years.
+        """
+        return tuple(_optional_year(self.param(name)) for name in _YEAR_RANGE_PARAMS[self.step])
 
     def stress_inputs(self) -> dict:
         """Step 2 stress inputs, keyed by portal parameter name."""

@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import Delaunay, QhullError
 
 
@@ -117,6 +116,33 @@ def external_year_message(requested_year: int, selected_year: int) -> str | None
     return f"External hydrologic model has no {requested_year} snapshot; using {selected_year}."
 
 
+def resolve_external_years(
+    model: pd.DataFrame, requested_min: int | None, requested_max: int | None,
+) -> tuple[list[int], str | None]:
+    """Snapshot years for a requested (min, max) range, and a note when none fall inside it.
+
+    A blank end is open. With no snapshot in the range, fall back to the single snapshot
+    MATLAB's slider would pick for the minimum year (:func:`resolve_external_year`).
+    Raises ValueError when min > max.
+    """
+    if requested_min is not None and requested_max is not None and int(requested_min) > int(requested_max):
+        raise ValueError(
+            f"The minimum year of interest ({int(requested_min)}) is after the maximum year of interest "
+            f"({int(requested_max)})."
+        )
+    years = available_years(model)
+    if not years:
+        raise ValueError("External hydrologic model has no snapshots.")
+    low = years[0] if requested_min is None else int(requested_min)
+    high = years[-1] if requested_max is None else int(requested_max)
+    in_range = [year for year in years if low <= year <= high]
+    if in_range:
+        return in_range, None
+    fallback = resolve_external_year(model, low)
+    span = str(low) if low == high else f"{low}–{high}"
+    return [fallback], f"External hydrologic model has no snapshot in {span}; using {fallback}."
+
+
 def interpolate_fault_pressures(model: pd.DataFrame, requested_year: int, latitudes, longitudes) -> tuple[int, np.ndarray]:
     """Linearly interpolate the selected snapshot onto fault coordinates.
 
@@ -191,8 +217,143 @@ def _interpolate_snapshot(snapshot: pd.DataFrame, latitudes, longitudes) -> np.n
         # SW–NE on the same lattice, which was the ~6% regression gap.
         x_axis, y_axis, value_grid = rectilinear
         return _interpolate_rectilinear_nw_se(x_axis, y_axis, value_grid, targets)
-    interpolator = LinearNDInterpolator(points, values, fill_value=np.nan)
-    return np.asarray(interpolator(targets), dtype=float)
+    return _interpolate_cgal_delaunay(points, values, targets)
+
+
+def _interpolate_cgal_delaunay(points: np.ndarray, values: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """Linear interpolation on the Delaunay triangulation MATLAB R2012b griddata builds.
+
+    Where four or more points lie on one circle the Delaunay triangulation is not
+    unique. Qhull (SciPy) then picks any split, while MATLAB's CGAL picks one with a
+    fixed symbolic perturbation. This matters for lattices with missing nodes (a
+    MODFLOW export without its inactive cells): Qhull's choice gave pressures up to
+    ~12% off MATLAB's. Start from Qhull's triangulation and flip edges with CGAL's
+    tie-break until every edge passes it; elsewhere the two triangulations agree.
+    Outside the convex hull the result is NaN.
+    """
+    center = points.mean(axis=0)
+    scale = float(np.max(np.ptp(points, axis=0))) or 1.0
+    pts = (points - center) / scale          # translation + positive scale: same triangulation
+    query = (np.asarray(targets, dtype=float) - center) / scale
+
+    qhull = Delaunay(pts)
+    triangles, cluster_of = _cgal_flip(pts, qhull.simplices)
+
+    result = np.full(len(query), np.nan)
+    located = qhull.find_simplex(query)
+    members: dict[int, list[int]] = {}
+    for tri_id in range(len(triangles)):
+        members.setdefault(cluster_of(tri_id), []).append(tri_id)
+    for k in np.flatnonzero(located >= 0):
+        candidates = triangles[members[cluster_of(int(located[k]))]]
+        corners = pts[candidates]                                    # (c, 3, 2)
+        v0 = corners[:, 1] - corners[:, 0]
+        v1 = corners[:, 2] - corners[:, 0]
+        v2 = query[k] - corners[:, 0]
+        denom = v0[:, 0] * v1[:, 1] - v1[:, 0] * v0[:, 1]
+        w1 = (v2[:, 0] * v1[:, 1] - v1[:, 0] * v2[:, 1]) / denom
+        w2 = (v0[:, 0] * v2[:, 1] - v2[:, 0] * v0[:, 1]) / denom
+        weights = np.column_stack((1.0 - w1 - w2, w1, w2))
+        best = int(np.argmax(weights.min(axis=1)))                   # the triangle holding the point
+        result[k] = float(weights[best] @ values[candidates[best]])
+    return result
+
+
+def _orientation(a, b, c) -> int:
+    det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return int(det > 0) - int(det < 0)
+
+
+def _in_circle_det(a, b, c, d) -> float:
+    rows = [(p[0] - d[0], p[1] - d[1]) for p in (a, b, c)]
+    m = [(x, y, x * x + y * y) for x, y in rows]
+    return (m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2])
+            - m[0][1] * (m[1][0] * m[2][2] - m[2][0] * m[1][2])
+            + m[0][2] * (m[1][0] * m[2][1] - m[2][0] * m[1][1]))
+
+
+_COCIRCULAR_TOL = 1e-12  # on coordinates normalised to a unit span
+
+
+def _in_conflict(pts: np.ndarray, i0: int, i1: int, i2: int, ip: int) -> bool:
+    """True when point ip is inside the circle of counter-clockwise triangle (i0, i1, i2).
+
+    Exactly co-circular points (within rounding) follow CGAL's perturbed predicate
+    (Delaunay_triangulation_2::side_of_oriented_circle with perturb = true): sort the
+    four points by x then y and let the largest decide.
+    """
+    det = _in_circle_det(pts[i0], pts[i1], pts[i2], pts[ip])
+    if abs(det) > _COCIRCULAR_TOL:
+        return det > 0
+    order = sorted((i0, i1, i2, ip), key=lambda i: (pts[i][0], pts[i][1]))
+    p0, p1, p2, p = pts[i0], pts[i1], pts[i2], pts[ip]
+    for largest in (order[3], order[2]):
+        if largest == ip:
+            return False
+        if largest == i2:
+            o = _orientation(p0, p1, p)
+        elif largest == i1:
+            o = _orientation(p0, p, p2)
+        else:
+            o = _orientation(p, p1, p2)
+        if o != 0:
+            return o > 0
+    return False
+
+
+def _cgal_flip(pts: np.ndarray, simplices: np.ndarray):
+    """Lawson-flip Qhull's triangulation to CGAL's tie-break.
+
+    Returns (triangles, cluster_of): the flipped triangles (same count and slots as
+    Qhull's simplices) and a function giving each slot's cluster. A flip only
+    re-splits the union of its two triangles, so a point Qhull places in simplex s
+    lies in one of the triangles of s's cluster.
+    """
+    pts = [(float(x), float(y)) for x, y in pts]   # plain floats: scalar predicates are hot
+    triangles = np.array(simplices, dtype=int)
+    for t in range(len(triangles)):
+        a, b, c = triangles[t]
+        if _orientation(pts[a], pts[b], pts[c]) < 0:
+            triangles[t] = (a, c, b)
+
+    parent = list(range(len(triangles)))
+
+    def cluster_of(t: int) -> int:
+        while parent[t] != t:
+            parent[t] = parent[parent[t]]
+            t = parent[t]
+        return t
+
+    edges: dict[tuple[int, int], set[int]] = {}
+    for t, tri in enumerate(triangles):
+        for k in range(3):
+            edges.setdefault(tuple(sorted((tri[k], tri[(k + 1) % 3]))), set()).add(t)
+
+    stack = [edge for edge, owners in edges.items() if len(owners) == 2]
+    while stack:
+        edge = stack.pop()
+        owners = edges.get(edge)
+        if owners is None or len(owners) != 2:
+            continue
+        t1, t2 = owners
+        tri1 = list(triangles[t1])
+        k = next(k for k in range(3) if {tri1[k], tri1[(k + 1) % 3]} == set(edge))
+        a, b, c = tri1[k], tri1[(k + 1) % 3], tri1[(k + 2) % 3]   # ccw, edge a-b, apex c
+        d = next(v for v in triangles[t2] if v not in edge)
+        if not _in_conflict(pts, a, b, c, d):
+            continue
+        # Flip a-b to c-d: (a, d, c) and (d, b, c), both counter-clockwise.
+        triangles[t1] = (a, d, c)
+        triangles[t2] = (d, b, c)
+        del edges[edge]
+        edges[tuple(sorted((c, d)))] = {t1, t2}
+        for e, old, new in (((a, d), t2, t1), ((b, c), t1, t2)):
+            owners_e = edges[tuple(sorted(e))]
+            owners_e.discard(old)
+            owners_e.add(new)
+        parent[cluster_of(t1)] = cluster_of(t2)
+        stack.extend(tuple(sorted(e)) for e in ((a, d), (d, b), (b, c), (c, a)))
+    return triangles, cluster_of
 
 
 def _unique_axis(values: np.ndarray) -> np.ndarray:

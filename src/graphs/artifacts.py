@@ -345,3 +345,81 @@ def apply_modern_subplots_layout(fig, *, rows: int, title: str = ""):
         tickfont={"color": MODERN_AXIS_COLOR},
         title_font={"color": MODERN_MUTED_TEXT_COLOR},
     )
+
+
+# ---- year dropdown shared by multi-year HTML graphs ----------------------------------
+YEAR_COLUMN = "Year"
+YEAR_SELECT_ID = "year-select"
+
+
+def years_in(df: Optional[pd.DataFrame], column: str = YEAR_COLUMN) -> list:
+    """Sorted distinct whole years in ``df[column]``; [] when the frame or column is missing."""
+    if is_empty_frame(df) or column not in df.columns:
+        return []
+    values = pd.to_numeric(df[column], errors="coerce").dropna()
+    return sorted({int(v) for v in values})
+
+
+def default_year(years: Iterable[int], selected_year=None) -> Optional[int]:
+    """``selected_year`` when it is one of ``years``, else the latest year; None for no years."""
+    years = sorted(int(y) for y in years)
+    if not years:
+        return None
+    if selected_year is not None and int(selected_year) in years:
+        return int(selected_year)
+    return years[-1]
+
+
+def year_select_css() -> str:
+    """CSS for the toolbar year dropdown (class ``year-select``), matching the graph toolbars."""
+    return f"""
+    .year-select-label {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: {MODERN_MUTED_TEXT_COLOR};
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .year-select {{
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      color: {MODERN_TEXT_COLOR};
+      background: #ffffff;
+      border: 1px solid #9ca3af;
+      border-radius: 6px;
+      padding: 4px 8px;
+      cursor: pointer;
+    }}
+    .year-select:focus {{
+      outline: 2px solid #2563eb;
+      outline-offset: 1px;
+    }}
+"""
+
+
+def year_select_html(years: Iterable[int], selected_year: int, *, onchange: str, label: str = "Year") -> str:
+    """A labelled ``<select id="year-select">``; empty string for fewer than two years.
+
+    ``onchange`` is the JS run on change, with ``this.value`` (a string) holding the year.
+    """
+    years = sorted(int(y) for y in years)
+    if len(years) < 2:
+        return ""
+    options = "".join(
+        f'<option value="{year}"{" selected" if year == int(selected_year) else ""}>{year}</option>'
+        for year in years
+    )
+    return (
+        f'<label class="year-select-label" for="{YEAR_SELECT_ID}">{label}'
+        f'<select id="{YEAR_SELECT_ID}" class="year-select" aria-label="{label}" onchange="{onchange}">'
+        f"{options}</select></label>"
+    )
+
+
+def title_for_years(base: str, years: Iterable[int]) -> str:
+    """``base`` plus " for Y" when one year is shown; multi-year graphs pick the year in a dropdown."""
+    years = list(years)
+    return f"{base} for {years[0]}" if len(years) == 1 else base

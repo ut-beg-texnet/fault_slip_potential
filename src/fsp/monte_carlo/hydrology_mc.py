@@ -24,7 +24,7 @@ def run_hydrology_mc_time_series(hydro_params, scenario,
                                   n_jobs: int = -1,
                                   return_sample_inputs: bool = False,
                                   result_mode: str = "raw",
-                                  sample_year=None):
+                                  progress=None):
     """Monte Carlo hydrology time series.
 
     Parameters
@@ -37,7 +37,11 @@ def run_hydrology_mc_time_series(hydro_params, scenario,
     result_mode:
         "raw" returns one row per SimulationID/Fault/Year.
         "mean" returns mean pressure per Fault/Year without materializing raw rows.
-        "year_samples" returns raw simulation rows for sample_year only.
+        "year_matrix" returns {year: (n_sims, n_faults) pressure array} (columns in
+        fault_df order) without materializing raw rows.
+
+    progress, when given, is called as progress(year, index, n_years) as each year's
+    pressures are computed (see InjectionScenario.fault_pressure_samples).
 
     If return_sample_inputs is true, also returns sampled hydrology inputs by SimulationID.
     """
@@ -78,18 +82,21 @@ def run_hydrology_mc_time_series(hydro_params, scenario,
     n_faults = len(fault_ids)
     mode = str(result_mode or "raw").lower()
 
+    if mode not in ("raw", "mean", "year_matrix"):
+        raise ValueError(f"Unknown result_mode {result_mode!r}.")
     years_to_emit = years
-    if mode == "year_samples":
-        selected_year = int(sample_year) if sample_year is not None else years[-1]
-        years_to_emit = [selected_year] if selected_year in years else years[-1:]
-    years_needed = years if mode == "mean" else years_to_emit
 
     # year -> (n_sims, n_faults) pressure array, one row per simulation
     year_matrix = scenario.fault_pressure_samples(
-        fault_lats, fault_lons, years_needed, STRho_list, n_jobs=n_jobs,
+        fault_lats, fault_lons, years, STRho_list, n_jobs=n_jobs, progress=progress,
     )
 
-    if mode == "mean":
+    if mode == "year_matrix":
+        results_df = {
+            int(yr): np.asarray(year_matrix.get(yr, np.zeros((n_sims, n_faults))), dtype=float)
+            for yr in years
+        }
+    elif mode == "mean":
         # Accumulate per-year mean pressures across all simulations
         year_pressures = {
             yr: year_matrix[yr].mean(axis=0)

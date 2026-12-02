@@ -2,6 +2,7 @@
 import html
 import json
 import os
+import re
 from typing import Optional
 
 import numpy as np
@@ -26,6 +27,7 @@ from graphs.artifacts import (
     SCIENTIFIC_COLORS,
     FSP_COLOR_SCALE,
     SLIP_PRESSURE_COLOR_SCALE,
+    YEAR_COLUMN,
     add_graph_warning,
     apply_modern_subplots_layout,
     apply_scientific_layout,
@@ -36,6 +38,10 @@ from graphs.artifacts import (
     remove_step_messages,
     remove_graph_artifact,
     write_plotly_artifact,
+    default_year,
+    year_select_css,
+    year_select_html,
+    years_in,
 )
 
 
@@ -176,6 +182,187 @@ def _deterministic_pressure_range_from_payload(series_payload: dict):
     return round(min_value, 6), round(max_value, 6)
 
 
+# ---------------------------------------------------------------------------
+# Year dropdown support for multi-year artifacts.
+#
+# With two or more distinct years in the input, a graph embeds one series
+# payload per year (``yearPayloads``, keyed by str(year)) and a toolbar
+# ``<select id="year-select">``. Every year's payload carries the same series
+# ids (the union over all years; a series missing from a year has empty data),
+# so switching years only swaps ``seriesPayload`` in place and re-renders:
+# selection, sort and colour-range state live outside the payload and survive.
+# With fewer than two years the templates receive ``year_view=None`` and every
+# year fragment below is an empty string, so the HTML is byte-identical to the
+# single-year output.
+# ---------------------------------------------------------------------------
+
+_YEAR_SELECT_ONCHANGE = "onYearChange(this.value)"
+
+_YEAR_SWITCH_JS_TEMPLATE = """
+    function yearAxisRange(valuesOf, padFraction, toZero) {
+      // Axis range over every year for the selected series, so axes compare between years.
+      let low = Infinity;
+      let high = -Infinity;
+      Object.keys(yearPayloads).forEach(function(year) {
+        const payload = yearPayloads[year] || {};
+        selectedSeriesIds.forEach(function(seriesId) {
+          const series = payload[seriesId];
+          if (!series) return;
+          valuesOf(series).forEach(function(values) {
+            (values || []).forEach(function(value) {
+              if (Number.isFinite(value)) {
+                if (value < low) low = value;
+                if (value > high) high = value;
+              }
+            });
+          });
+        });
+      });
+      if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
+      if (toZero) {
+        low = Math.min(0, low);
+        high = Math.max(0, high);
+      }
+      const span = (high - low) || Math.abs(high) || 1;
+      return [toZero && low === 0 ? 0 : low - span * padFraction, high + span * padFraction];
+    }
+
+    function yearRangeOption(valuesOf, padFraction, toZero) {
+      const range = yearAxisRange(valuesOf, padFraction, toZero);
+      return range ? { range: range } : {};
+    }
+
+    function onYearChange(value) {
+      const year = String(value);
+      if (!Object.prototype.hasOwnProperty.call(yearPayloads, year)) return;
+      currentYear = year;
+      Object.keys(seriesPayload).forEach(function(seriesId) {
+        delete seriesPayload[seriesId];
+      });
+      Object.assign(seriesPayload, yearPayloads[year]);
+      const titleElement = document.querySelector('.toolbar-title');
+      if (titleElement) titleElement.textContent = yearTitles[year] || title;
+__AFTER_SWAP__
+    }
+
+    (function syncYearSelect() {
+      // Browsers may restore a stale <select> value on reload; keep it on the rendered year.
+      const yearSelect = document.getElementById('year-select');
+      if (yearSelect) yearSelect.value = currentYear;
+    })();
+"""
+
+# Re-render after a year swap, keeping the legend's scroll position.
+_YEAR_REBUILD_LEGEND_JS = """      const legendElement = document.getElementById('series-legend');
+      const legendScrollTop = legendElement ? legendElement.scrollTop : 0;
+      populateLegend();
+      if (legendElement) legendElement.scrollTop = legendScrollTop;
+      renderSeries();"""
+
+
+def _year_titles(title: str, years, selected_year) -> dict:
+    """Per-year page titles: a year token in ``title`` is replaced with each year."""
+    candidates = ([int(selected_year)] if selected_year is not None else []) + list(years)
+    for candidate in candidates:
+        pattern = rf"(?<!\d){candidate}(?!\d)"
+        if re.search(pattern, title):
+            return {str(year): re.sub(pattern, str(year), title) for year in years}
+    return {str(year): title for year in years}
+
+
+def _frames_by_year(df: pd.DataFrame, years) -> dict:
+    year_values = pd.to_numeric(df[YEAR_COLUMN], errors="coerce")
+    return {year: df[year_values == year] for year in years}
+
+
+def _year_view(
+    *, title: str, years, initial_year: int, payloads: dict, selected_year, shared_fields: Optional[dict] = None,
+) -> dict:
+    """``shared_fields`` ({series_id: {field: value}}) are year-independent fields embedded once
+    and merged into every year's series entry in the page (e.g. the geomechanics CDF)."""
+    return {
+        "years": list(years),
+        "initial": int(initial_year),
+        "payloads": payloads,
+        "titles": _year_titles(title, years, selected_year),
+        "shared_fields": shared_fields,
+    }
+
+
+def _year_fragments(year_view: Optional[dict], *, title: str, after_swap_js: str) -> dict:
+    """HTML/JS fragments for the year dropdown; all empty when ``year_view`` is None."""
+    if year_view is None:
+        return {
+            "title_html": html.escape(title),
+            "css": "",
+            "toolbar": "",
+            "data_js": "",
+            "payload_js": None,
+            "layout_js": "",
+            "functions_js": "",
+        }
+    initial_key = str(year_view["initial"])
+    data_js = (
+        f"    const yearPayloads = {json.dumps(year_view['payloads'], separators=(',', ':'))};\n"
+        f"    const yearTitles = {json.dumps(year_view['titles'], separators=(',', ':'))};\n"
+        f"    let currentYear = {json.dumps(initial_key)};\n"
+    )
+    if year_view.get("shared_fields"):
+        data_js += (
+            f"    const yearSharedFields = {json.dumps(year_view['shared_fields'], separators=(',', ':'))};\n"
+            "    Object.keys(yearPayloads).forEach(function(year) {\n"
+            "      Object.keys(yearPayloads[year]).forEach(function(seriesId) {\n"
+            "        Object.assign(yearPayloads[year][seriesId], yearSharedFields[seriesId] || {});\n"
+            "      });\n"
+            "    });\n"
+        )
+    return {
+        "title_html": html.escape(year_view["titles"].get(initial_key, title)),
+        "css": year_select_css(),
+        "toolbar": "\n      " + year_select_html(
+            year_view["years"], year_view["initial"], onchange=_YEAR_SELECT_ONCHANGE,
+        ),
+        "data_js": data_js,
+        "payload_js": "Object.assign({}, yearPayloads[currentYear])",
+        # Constant uirevision keeps the user's zoom/pan across Plotly.react calls
+        # (Plotly only overrides it when the layout's own range value changes).
+        "layout_js": "\n        uirevision: 'year-select',",
+        "functions_js": _YEAR_SWITCH_JS_TEMPLATE.replace("__AFTER_SWAP__", after_swap_js),
+    }
+
+
+# Multi-year CDF payloads are embedded once per year, so they are compacted: at most
+# this many drawn points per curve, pressures to 0.01 psi, probabilities to 1e-4.
+# The curves are monotone exceedance steps, so this is visually lossless. Anything
+# computed from the samples (displayed FSP, stats) still uses the full data.
+YEAR_CDF_MAX_POINTS = 200
+YEAR_CDF_X_DECIMALS = 2
+YEAR_CDF_Y_DECIMALS = 4
+
+
+def _compact_curve_points(x_values, y_values, *, x_decimals: Optional[int] = None, y_decimals: Optional[int] = None):
+    """Compacted (x, y) lists for multi-year payloads: at most YEAR_CDF_MAX_POINTS points,
+    keeping the first and last points and evenly spaced indices in between, then rounded
+    (default YEAR_CDF_X_DECIMALS / YEAR_CDF_Y_DECIMALS)."""
+    x_decimals = YEAR_CDF_X_DECIMALS if x_decimals is None else x_decimals
+    y_decimals = YEAR_CDF_Y_DECIMALS if y_decimals is None else y_decimals
+    x_array = np.asarray(x_values, dtype=float)
+    y_array = np.asarray(y_values, dtype=float)
+    if len(x_array) > YEAR_CDF_MAX_POINTS:
+        indices = np.unique(np.round(np.linspace(0, len(x_array) - 1, YEAR_CDF_MAX_POINTS)).astype(int))
+        x_array = x_array[indices]
+        y_array = y_array[indices]
+    return np.round(x_array, x_decimals).tolist(), np.round(y_array, y_decimals).tolist()
+
+
+def _fill_year_payloads(payloads_by_year: dict, series_ids, missing_entry) -> dict:
+    """Give every year an entry for every series id (``missing_entry(id)`` where absent)."""
+    return {
+        str(year): {series_id: payload.get(series_id) or missing_entry(series_id) for series_id in series_ids}
+        for year, payload in payloads_by_year.items()
+    }
+
+
 def _single_series_plotly_html(
     *,
     title: str,
@@ -194,9 +381,15 @@ def _single_series_plotly_html(
     color_tab_label: str = "Color Range",
     default_color_min: Optional[float] = None,
     default_color_max: Optional[float] = None,
+    year_view: Optional[dict] = None,
 ):
-    title_html = html.escape(title)
-    payload_json = json.dumps(series_payload, separators=(",", ":"))
+    yv = _year_fragments(year_view, title=title, after_swap_js=_YEAR_REBUILD_LEGEND_JS)
+    yv_xaxis_js = (
+        "\n          ...(xType === 'log' ? {} : yearRangeOption(function(series) { return [series.x]; }, 0.02, false)),"
+        if year_view is not None else ""
+    )
+    title_html = yv["title_html"]
+    payload_json = yv["payload_js"] or json.dumps(series_payload, separators=(",", ":"))
     default_id_json = json.dumps(default_id)
     title_json = json.dumps(title)
     x_label_json = json.dumps(x_label)
@@ -558,13 +751,13 @@ def _single_series_plotly_html(
         flex-direction: column;
       }}
     }}
-  </style>
+{yv['css']}  </style>
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
   <div class="viewer">
     <div class="toolbar">
-      <div class="toolbar-title">{title_html}</div>
+      <div class="toolbar-title">{title_html}</div>{yv['toolbar']}
       {year_toolbar_html}
       <div id="selection-summary" class="toolbar-status"></div>
     </div>
@@ -623,7 +816,7 @@ def _single_series_plotly_html(
     </div>
   </div>
   <script>
-    const title = {title_json};
+{yv['data_js']}    const title = {title_json};
     const seriesPayload = {payload_json};
     const seriesIds = {series_ids_json};
     const defaultId = {default_id_json};
@@ -934,7 +1127,7 @@ def _single_series_plotly_html(
         paper_bgcolor: '{MODERN_PLOT_BG}',
         plot_bgcolor: '{MODERN_PLOT_BG}',
         showlegend: false,
-        hovermode: 'closest',
+        hovermode: 'closest',{yv['layout_js']}
         annotations: activeSeriesIds.length ? [] : [{{
           text: 'Select at least one fault from the legend to display its curve.',
           x: 0.5,
@@ -944,7 +1137,7 @@ def _single_series_plotly_html(
           showarrow: false,
           font: {{ size: 14, color: '{MODERN_MUTED_TEXT_COLOR}' }}
         }}],
-        xaxis: {{
+        xaxis: {{{yv_xaxis_js}
           title: {{ text: xLabel, standoff: 10, font: {{ color: '{MODERN_MUTED_TEXT_COLOR}' }} }},
           type: xType,
           showgrid: true,
@@ -971,7 +1164,7 @@ def _single_series_plotly_html(
       }};
       Plotly.react(document.getElementById('plot'), traces, layout, plotConfig);
     }}
-
+{yv['functions_js']}
     initializeColorRange();
     populateLegend();
     renderSeries();
@@ -997,9 +1190,33 @@ def _multi_curve_selector_plotly_html(
     x_range=None,
     x_dtick=None,
     y_dtick=None,
+    year_view: Optional[dict] = None,
+    year_no_data_message: Optional[str] = None,
 ):
-    title_html = html.escape(title)
-    payload_json = json.dumps(series_payload, separators=(",", ":"))
+    """``year_no_data_message`` (year mode only) replaces an empty plot when none of the
+    selected series has points in the chosen year; ``{year}`` is replaced with that year."""
+    yv = _year_fragments(year_view, title=title, after_swap_js="      renderSeries();")
+    yv_yaxis_js = (
+        "\n          ...yearRangeOption(function(series) { return [series.y]; }, 0.05, true),"
+        if year_view is not None else ""
+    )
+    empty_condition_js = "activeSeriesIds.length"
+    empty_text_js = "selectorEmptyMessage"
+    if year_view is not None and year_no_data_message:
+        yv = dict(yv)
+        yv["functions_js"] += (
+            f"\n    const yearNoDataMessage = {json.dumps(year_no_data_message)};\n"
+            "    function seriesHasPoints(seriesId) {\n"
+            "      const series = seriesPayload[seriesId];\n"
+            "      return !!(series && series.x && series.x.length);\n"
+            "    }\n"
+        )
+        empty_condition_js = "activeSeriesIds.some(seriesHasPoints)"
+        empty_text_js = (
+            "(activeSeriesIds.length ? yearNoDataMessage.split('{year}').join(currentYear) : selectorEmptyMessage)"
+        )
+    title_html = yv["title_html"]
+    payload_json = yv["payload_js"] or json.dumps(series_payload, separators=(",", ":"))
     title_json = json.dumps(title)
     x_label_json = json.dumps(x_label)
     y_label_json = json.dumps(y_label)
@@ -1240,13 +1457,13 @@ def _multi_curve_selector_plotly_html(
         width: 100%;
       }}
     }}
-  </style>
+{yv['css']}  </style>
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
   <div class="viewer">
     <div class="toolbar">
-      <div class="toolbar-title">{title_html}</div>
+      <div class="toolbar-title">{title_html}</div>{yv['toolbar']}
       <div id="selection-summary" class="toolbar-status"></div>
     </div>
     <div class="content">
@@ -1279,7 +1496,7 @@ def _multi_curve_selector_plotly_html(
     </div>
   </div>
   <script>
-    const title = {title_json};
+{yv['data_js']}    const title = {title_json};
     const seriesPayload = {payload_json};
     const seriesIds = {series_ids_json};
     const xLabel = {x_label_json};
@@ -1387,9 +1604,9 @@ def _multi_curve_selector_plotly_html(
         paper_bgcolor: '{MODERN_PLOT_BG}',
         plot_bgcolor: '{MODERN_PLOT_BG}',
         showlegend: false,
-        hovermode: 'closest',
-        annotations: activeSeriesIds.length ? [] : [{{
-          text: selectorEmptyMessage,
+        hovermode: 'closest',{yv['layout_js']}
+        annotations: {empty_condition_js} ? [] : [{{
+          text: {empty_text_js},
           x: 0.5,
           y: 0.5,
           xref: 'paper',
@@ -1410,7 +1627,7 @@ def _multi_curve_selector_plotly_html(
           ...(xRange ? {{ range: xRange }} : {{}}),
           ...(xDtick !== null ? {{ tick0: 0, dtick: xDtick }} : {{}})
         }},
-        yaxis: {{
+        yaxis: {{{yv_yaxis_js}
           title: {{ text: yLabel, standoff: 12, font: {{ color: '{MODERN_MUTED_TEXT_COLOR}' }} }},
           showgrid: true,
           gridcolor: '{MODERN_GRID_COLOR}',
@@ -1425,7 +1642,7 @@ def _multi_curve_selector_plotly_html(
       }};
       Plotly.react(document.getElementById('plot'), traces, layout, plotConfig);
     }}
-
+{yv['functions_js']}
     populateLegend();
     renderSeries();
     window.addEventListener('resize', function() {{
@@ -1442,10 +1659,23 @@ def _paired_hydrology_geomechanics_cdf_html(
     title: str,
     series_payload: dict,
     default_id: str,
+    year_view: Optional[dict] = None,
 ):
-    title_html = html.escape(title)
+    yv = _year_fragments(year_view, title=title, after_swap_js=_YEAR_REBUILD_LEGEND_JS)
+    yv_xaxis_js = (
+        "\n          ...yearRangeOption(function(series) { return ["
+        "series.hydrology ? series.hydrology.x : [], series.geomechanics ? series.geomechanics.x : []"
+        "]; }, 0.02, false),"
+        if year_view is not None else ""
+    )
+    # A fault with no hydrology CDF in the shown year has no FSP for that year.
+    yv_format_fsp_js = (
+        "\n      if (value === null || value === undefined) return 'n/a';"
+        if year_view is not None else ""
+    )
+    title_html = yv["title_html"]
     title_json = json.dumps(title)
-    payload_json = json.dumps(series_payload, separators=(",", ":"))
+    payload_json = yv["payload_js"] or json.dumps(series_payload, separators=(",", ":"))
     series_ids_json = json.dumps(list(series_payload.keys()))
     default_id_json = json.dumps(default_id)
     config_json = json.dumps(PLOTLY_CONFIG)
@@ -1661,13 +1891,13 @@ def _paired_hydrology_geomechanics_cdf_html(
         max-height: none;
       }}
     }}
-  </style>
+{yv['css']}  </style>
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
   <div class="viewer">
     <div class="toolbar">
-      <div class="toolbar-title">{title_html}</div>
+      <div class="toolbar-title">{title_html}</div>{yv['toolbar']}
       <div class="toolbar-controls">
         <label class="ctrl-label" for="max-delta-pp">Max Delta PP (psi):</label>
         <input type="number" id="max-delta-pp" class="ctrl-input"
@@ -1704,7 +1934,7 @@ def _paired_hydrology_geomechanics_cdf_html(
     </div>
   </div>
   <script>
-    const title = {title_json};
+{yv['data_js']}    const title = {title_json};
     const seriesPayload = {payload_json};
     const seriesIds = {series_ids_json};
     const defaultId = {default_id_json};
@@ -1719,7 +1949,7 @@ def _paired_hydrology_geomechanics_cdf_html(
       summary.textContent = selectedSeriesIds.size + ' of ' + seriesIds.length + ' faults visible';
     }}
 
-    function formatFsp(value) {{
+    function formatFsp(value) {{{yv_format_fsp_js}
       return Number.isFinite(value) ? value.toFixed(2) : '0.00';
     }}
 
@@ -1871,7 +2101,7 @@ def _paired_hydrology_geomechanics_cdf_html(
         paper_bgcolor: '{MODERN_PLOT_BG}',
         plot_bgcolor: '{MODERN_PLOT_BG}',
         showlegend: false,
-        hovermode: 'closest',
+        hovermode: 'closest',{yv['layout_js']}
         annotations: activeSeriesIds.length ? [] : [{{
           text: 'Select at least one fault from the legend to display its curves.',
           x: 0.5,
@@ -1881,7 +2111,7 @@ def _paired_hydrology_geomechanics_cdf_html(
           showarrow: false,
           font: {{ size: 14, color: '{MODERN_MUTED_TEXT_COLOR}' }}
         }}],
-        xaxis: {{
+        xaxis: {{{yv_xaxis_js}
           title: {{ text: 'Pore Pressure on fault (psi)', standoff: 10, font: {{ color: '{MODERN_MUTED_TEXT_COLOR}' }} }},
           showgrid: true,
           gridcolor: '{MODERN_GRID_COLOR}',
@@ -1907,7 +2137,7 @@ def _paired_hydrology_geomechanics_cdf_html(
       }};
       Plotly.react(document.getElementById('plot'), traces, layout, plotConfig);
     }}
-
+{yv['functions_js']}
     populateLegend();
     renderSeries();
     window.addEventListener('resize', function() {{
@@ -1917,6 +2147,73 @@ def _paired_hydrology_geomechanics_cdf_html(
 </body>
 </html>
 """
+
+
+def _cdf_series_entry(fault_id: str, fault_df: Optional[pd.DataFrame], *, compact: bool = False) -> dict:
+    """One fault's CDF payload; ``fault_df=None`` gives an empty series (no data that year).
+
+    ``compact`` (multi-year payloads) caps and rounds the drawn points; see _compact_curve_points.
+    """
+    det_slip_pressure = None
+    if fault_df is None:
+        x_values, y_values = [], []
+    else:
+        fault_df = fault_df.sort_values("slip_pressure")
+        if "det_slip_pressure" in fault_df.columns:
+            det_values = pd.to_numeric(fault_df["det_slip_pressure"], errors="coerce").dropna()
+            if not det_values.empty:
+                det_slip_pressure = round(float(det_values.iloc[0]), 6)
+        if compact:
+            x_values, y_values = _compact_curve_points(fault_df["slip_pressure"], fault_df["probability"])
+        else:
+            x_values = fault_df["slip_pressure"].round(6).tolist()
+            y_values = fault_df["probability"].round(6).tolist()
+    return {
+        "label": str(fault_id),
+        "x": x_values,
+        "y": y_values,
+        "mode": "lines",
+        "hovertemplate": "Pressure: %{x:,.2f} psi<br>Probability: %{y:.3f}<extra></extra>",
+        "detSlipPressure": det_slip_pressure,
+    }
+
+
+def _cdf_series_payload(graph_df: pd.DataFrame, *, compact: bool = False) -> dict:
+    return {
+        str(fault_id): _cdf_series_entry(str(fault_id), fault_df, compact=compact)
+        for fault_id, fault_df in graph_df.groupby(graph_df["ID"].astype(str), sort=True)
+    }
+
+
+def _series_colors_across_years(year_payloads: dict, series_ids) -> dict:
+    """Per-year series colours on one deterministic slip-pressure scale spanning all years.
+
+    Series without a deterministic pressure keep one fixed palette colour in every year.
+    """
+    fallback = {series_id: SCIENTIFIC_COLORS[index % len(SCIENTIFIC_COLORS)] for index, series_id in enumerate(series_ids)}
+    values = []
+    for payload in year_payloads.values():
+        for entry in payload.values():
+            try:
+                values.append(float(entry.get("detSlipPressure")))
+            except (TypeError, ValueError):
+                continue
+    values = [value for value in values if np.isfinite(value)]
+    if not values:
+        return {year_key: dict(fallback) for year_key in year_payloads}
+    min_value, max_value = min(values), max(values)
+    span = max_value - min_value
+    colors = {}
+    for year_key, payload in year_payloads.items():
+        colors[year_key] = {}
+        for series_id in series_ids:
+            value = payload.get(series_id, {}).get("detSlipPressure")
+            if value is None:
+                colors[year_key][series_id] = fallback[series_id]
+                continue
+            normalized = 0.5 if span <= 0 else (float(value) - min_value) / span
+            colors[year_key][series_id] = _interpolate_colorscale(SLIP_PRESSURE_COLOR_SCALE, normalized)
+    return colors
 
 
 def save_cdf_artifact(
@@ -1931,7 +2228,13 @@ def save_cdf_artifact(
     display_order: int,
     show_color_tab: bool = True,
     color_tab_label: str = "Pore Pressure to Slip",
+    selected_year: int | None = None,
 ):
+    """Save a per-fault CDF chart.
+
+    With two or more distinct years in an optional ``Year`` column of ``cdf_df``, the page
+    gets a year dropdown opening on ``default_year(years, selected_year)``.
+    """
     prefix = _warn_prefix(title)
     try:
         remove_step_messages(helper, step_index, prefix)
@@ -1944,29 +2247,44 @@ def save_cdf_artifact(
             add_graph_warning(helper, step_index, f"{prefix} because no valid CDF records were available.")
             return None
 
-        series_payload = {}
-        for fault_id, fault_df in graph_df.groupby(graph_df["ID"].astype(str), sort=True):
-            fault_df = fault_df.sort_values("slip_pressure")
-            det_slip_pressure = None
-            if "det_slip_pressure" in fault_df.columns:
-                det_values = pd.to_numeric(fault_df["det_slip_pressure"], errors="coerce").dropna()
-                if not det_values.empty:
-                    det_slip_pressure = round(float(det_values.iloc[0]), 6)
-            series_payload[str(fault_id)] = {
-                "label": str(fault_id),
-                "x": fault_df["slip_pressure"].round(6).tolist(),
-                "y": fault_df["probability"].round(6).tolist(),
-                "mode": "lines",
-                "hovertemplate": "Pressure: %{x:,.2f} psi<br>Probability: %{y:.3f}<extra></extra>",
-                "detSlipPressure": det_slip_pressure,
+        years = years_in(cdf_df)
+        year_view = None
+        if len(years) < 2:
+            series_payload = _cdf_series_payload(graph_df)
+            for fault_id, color in _series_colors_from_payload(series_payload).items():
+                series_payload[fault_id]["color"] = color
+            auto_color_min, auto_color_max = _deterministic_pressure_range_from_payload(series_payload)
+            default_id = next(iter(series_payload))
+        else:
+            initial_year = default_year(years, selected_year)
+            payloads_by_year = {
+                year: _cdf_series_payload(frame, compact=True)
+                for year, frame in _frames_by_year(graph_df, years).items()
             }
+            series_ids = sorted({series_id for payload in payloads_by_year.values() for series_id in payload})
+            if not series_ids:
+                add_graph_warning(helper, step_index, f"{prefix} because no valid CDF records were available.")
+                return None
+            year_payloads = _fill_year_payloads(
+                payloads_by_year, series_ids, lambda series_id: _cdf_series_entry(series_id, None),
+            )
+            colors_by_year = _series_colors_across_years(year_payloads, series_ids)
+            for year_key, payload in year_payloads.items():
+                for series_id, entry in payload.items():
+                    entry["color"] = colors_by_year[year_key][series_id]
+            # Colour range spans every year so colours compare between years.
+            auto_color_min, auto_color_max = _deterministic_pressure_range_from_payload({
+                f"{year_key}/{series_id}": entry
+                for year_key, payload in year_payloads.items()
+                for series_id, entry in payload.items()
+            })
+            series_payload = year_payloads[str(initial_year)]
+            default_id = series_ids[0]
+            year_view = _year_view(
+                title=title, years=years, initial_year=initial_year,
+                payloads=year_payloads, selected_year=selected_year,
+            )
 
-        for fault_id, color in _series_colors_from_payload(series_payload).items():
-            series_payload[fault_id]["color"] = color
-
-        auto_color_min, auto_color_max = _deterministic_pressure_range_from_payload(series_payload)
-
-        default_id = next(iter(series_payload))
         html_text = _single_series_plotly_html(
             title=title,
             series_payload=series_payload,
@@ -1979,6 +2297,7 @@ def save_cdf_artifact(
             y_tickformat=".2f",
             show_color_tab=show_color_tab,
             color_tab_label=color_tab_label,
+            year_view=year_view,
         )
         return _write_html_artifact(
             helper,
@@ -1994,6 +2313,79 @@ def save_cdf_artifact(
         return None
 
 
+_MISSING_FSP_COLOR = "#94a3b8"
+
+
+def _paired_series_entry(
+    fault_id: str, hyd_fault_df: Optional[pd.DataFrame], geo_fault_df: pd.DataFrame, *, compact: bool = False,
+) -> dict:
+    """One fault's paired payload; ``hyd_fault_df=None`` means no hydrology (and no FSP) that year.
+
+    ``compact`` (multi-year payloads) caps and rounds only the drawn curves; FSP and stats
+    always use the full samples.
+    """
+    geo_pressures = geo_fault_df["slip_pressure"].to_numpy(dtype=float)
+    geo_clean = geo_pressures[np.isfinite(geo_pressures)]
+    if hyd_fault_df is None:
+        fsp = None
+        hyd_clean = np.array([], dtype=float)
+        hydrology = None
+    else:
+        hyd_fault_df = hyd_fault_df.sort_values("slip_pressure")
+        hydro_pressures = hyd_fault_df["slip_pressure"].to_numpy(dtype=float)
+        fsp = displayed_legacy_fsp(geo_pressures, hydro_pressures)
+        hyd_clean = hydro_pressures[np.isfinite(hydro_pressures)]
+        if compact:
+            hyd_x, hyd_y = _compact_curve_points(hyd_fault_df["slip_pressure"], hyd_fault_df["probability"])
+            hydrology = {"x": hyd_x, "y": hyd_y}
+        else:
+            hydrology = {
+                "x": hyd_fault_df["slip_pressure"].round(6).tolist(),
+                "y": hyd_fault_df["probability"].round(6).tolist(),
+            }
+
+    if compact:
+        geo_x, geo_y = _compact_curve_points(geo_fault_df["slip_pressure"], geo_fault_df["probability"])
+        geomechanics = {"x": geo_x, "y": geo_y}
+    else:
+        geomechanics = {
+            "x": geo_fault_df["slip_pressure"].round(6).tolist(),
+            "y": geo_fault_df["probability"].round(6).tolist(),
+        }
+
+    stats = {
+        "hydrologyMedian": round(float(np.quantile(hyd_clean, 0.50)), 6) if len(hyd_clean) else None,
+        "hydrologyP95": round(float(np.quantile(hyd_clean, 0.95)), 6) if len(hyd_clean) else None,
+        "hydrologyMax": round(float(np.max(hyd_clean)), 6) if len(hyd_clean) else None,
+        "geomechanicsP10": round(float(np.quantile(geo_clean, 0.10)), 6) if len(geo_clean) else None,
+        "geomechanicsP50": round(float(np.quantile(geo_clean, 0.50)), 6) if len(geo_clean) else None,
+        "geomechanicsP90": round(float(np.quantile(geo_clean, 0.90)), 6) if len(geo_clean) else None,
+    }
+
+    return {
+        "label": str(fault_id),
+        "fsp": fsp,
+        # Color the geomechanics CDF curve by FSP (green=low, red=high), matching the
+        # legacy MATLAB getcolor(cmapGYR, fsp, 0, 1). SLIP_PRESSURE_COLOR_SCALE runs
+        # red->green over 0->1, so pass (1 - fsp) to land green at fsp=0, red at fsp=1.
+        "color": _MISSING_FSP_COLOR if fsp is None else _interpolate_colorscale(SLIP_PRESSURE_COLOR_SCALE, 1.0 - fsp),
+        "stats": stats,
+        "hydrology": hydrology,
+        "geomechanics": geomechanics,
+    }
+
+
+def _paired_series_payload(hyd_df: pd.DataFrame, geo_groups: dict, *, compact: bool = False) -> dict:
+    """Paired payload for faults with both hydrology rows in ``hyd_df`` and a geomechanics CDF."""
+    series_payload = {}
+    for fault_id, hyd_fault_df in hyd_df.assign(ID=hyd_df["ID"].astype(str)).groupby("ID", sort=True):
+        geo_fault_df = geo_groups.get(str(fault_id))
+        if geo_fault_df is None or geo_fault_df.empty:
+            continue
+        series_payload[str(fault_id)] = _paired_series_entry(str(fault_id), hyd_fault_df, geo_fault_df, compact=compact)
+    return series_payload
+
+
 def save_probabilistic_hydrology_cdf_artifact(
     helper,
     step_index: int,
@@ -2003,7 +2395,14 @@ def save_probabilistic_hydrology_cdf_artifact(
     artifact_key: str,
     title: str,
     display_order: int,
+    selected_year: int | None = None,
 ):
+    """Save the paired hydrology-exceedance / geomechanics-CDF chart.
+
+    Only ``hydrology_cdf_df`` may carry a ``Year`` column; with two or more distinct years the
+    page gets a year dropdown and each year's FSP per fault is computed from that year's
+    hydrology against the (year-independent) geomechanics CDF.
+    """
     prefix = _warn_prefix(title)
     try:
         remove_step_messages(helper, step_index, prefix)
@@ -2029,45 +2428,31 @@ def save_probabilistic_hydrology_cdf_artifact(
             for fid, group in geo_df.assign(ID=geo_df["ID"].astype(str)).groupby("ID", sort=False)
         }
 
-        series_payload = {}
-        for fault_id, hyd_fault_df in hyd_df.assign(ID=hyd_df["ID"].astype(str)).groupby("ID", sort=True):
-            hyd_fault_df = hyd_fault_df.sort_values("slip_pressure")
-            geo_fault_df = geo_groups.get(str(fault_id))
-            if geo_fault_df is None or geo_fault_df.empty:
-                continue
-
-            hydro_pressures = hyd_fault_df["slip_pressure"].to_numpy(dtype=float)
-            geo_pressures = geo_fault_df["slip_pressure"].to_numpy(dtype=float)
-            fsp = displayed_legacy_fsp(geo_pressures, hydro_pressures)
-
-            hyd_clean = hydro_pressures[np.isfinite(hydro_pressures)]
-            geo_clean = geo_pressures[np.isfinite(geo_pressures)]
-            stats = {
-                "hydrologyMedian": round(float(np.quantile(hyd_clean, 0.50)), 6) if len(hyd_clean) else None,
-                "hydrologyP95": round(float(np.quantile(hyd_clean, 0.95)), 6) if len(hyd_clean) else None,
-                "hydrologyMax": round(float(np.max(hyd_clean)), 6) if len(hyd_clean) else None,
-                "geomechanicsP10": round(float(np.quantile(geo_clean, 0.10)), 6) if len(geo_clean) else None,
-                "geomechanicsP50": round(float(np.quantile(geo_clean, 0.50)), 6) if len(geo_clean) else None,
-                "geomechanicsP90": round(float(np.quantile(geo_clean, 0.90)), 6) if len(geo_clean) else None,
+        years = years_in(hydrology_cdf_df)
+        year_view = None
+        if len(years) < 2:
+            series_payload = _paired_series_payload(hyd_df, geo_groups)
+        else:
+            initial_year = default_year(years, selected_year)
+            # The geomechanics CDF is year-independent; FSP is recomputed for each year's hydrology.
+            payloads_by_year = {
+                year: _paired_series_payload(frame, geo_groups, compact=True)
+                for year, frame in _frames_by_year(hyd_df, years).items()
             }
-
-            series_payload[str(fault_id)] = {
-                "label": str(fault_id),
-                "fsp": fsp,
-                # Color the geomechanics CDF curve by FSP (green=low, red=high), matching the
-                # legacy MATLAB getcolor(cmapGYR, fsp, 0, 1). SLIP_PRESSURE_COLOR_SCALE runs
-                # red->green over 0->1, so pass (1 - fsp) to land green at fsp=0, red at fsp=1.
-                "color": _interpolate_colorscale(SLIP_PRESSURE_COLOR_SCALE, 1.0 - fsp),
-                "stats": stats,
-                "hydrology": {
-                    "x": hyd_fault_df["slip_pressure"].round(6).tolist(),
-                    "y": hyd_fault_df["probability"].round(6).tolist(),
-                },
-                "geomechanics": {
-                    "x": geo_fault_df["slip_pressure"].round(6).tolist(),
-                    "y": geo_fault_df["probability"].round(6).tolist(),
-                },
-            }
+            series_ids = sorted({series_id for payload in payloads_by_year.values() for series_id in payload})
+            year_payloads = _fill_year_payloads(
+                payloads_by_year, series_ids,
+                lambda series_id: _paired_series_entry(series_id, None, geo_groups[series_id], compact=True),
+            )
+            shared_fields = {}
+            for payload in year_payloads.values():
+                for series_id, entry in payload.items():
+                    shared_fields[series_id] = {"geomechanics": entry.pop("geomechanics")}
+            series_payload = year_payloads[str(initial_year)]
+            year_view = _year_view(
+                title=title, years=years, initial_year=initial_year, payloads=year_payloads,
+                selected_year=selected_year, shared_fields=shared_fields,
+            )
 
         if not series_payload:
             add_graph_warning(helper, step_index, f"{prefix} because no faults had both hydrology and geomechanics CDF data.")
@@ -2085,6 +2470,7 @@ def save_probabilistic_hydrology_cdf_artifact(
             title=title,
             series_payload=series_payload,
             default_id=default_id,
+            year_view=year_view,
         )
         return _write_html_artifact(
             helper,
@@ -3172,16 +3558,62 @@ def save_fault_sensitivity_artifact(
         return None
 
 
+def _radial_series_entry(well_id: str, well_df: Optional[pd.DataFrame], color: str, *, compact: bool = False) -> dict:
+    """One well's radial curve; ``well_df=None`` gives an empty series (no data that year).
+
+    ``compact`` (multi-year payloads) rounds distance to 0.01 km and pressure to 0.01 psi
+    (and applies the YEAR_CDF_MAX_POINTS cap, which step 4's 200-point curves never hit).
+    """
+    if well_df is None:
+        x_values, y_values = [], []
+    else:
+        well_df = well_df.sort_values("Distance_km")
+        if compact:
+            x_values, y_values = _compact_curve_points(
+                well_df["Distance_km"], well_df["Pressure_psi"], x_decimals=2, y_decimals=2,
+            )
+        else:
+            x_values = [round(float(value), 6) for value in well_df["Distance_km"]]
+            y_values = [round(float(value), 6) for value in well_df["Pressure_psi"]]
+    return {
+        "label": f"Well {well_id}",
+        "x": x_values,
+        "y": y_values,
+        "mode": "lines",
+        "color": color,
+        "hovertemplate": (
+            "Well: Well "
+            + str(well_id)
+            + "<br>Distance: %{x:,.2f} km<br>Pressure: %{y:,.2f} psi<extra></extra>"
+        ),
+    }
+
+
+def _radial_series_payload(graph_df: pd.DataFrame, colors: Optional[dict] = None, *, compact: bool = False) -> dict:
+    """Radial payload per well; colours come from ``colors`` or the palette in well order."""
+    series_payload = {}
+    well_groups = list(graph_df.groupby(graph_df["ID"].astype(str), sort=True))
+    for index, (well_id, well_df) in enumerate(well_groups):
+        color = colors[str(well_id)] if colors is not None else SCIENTIFIC_COLORS[index % len(SCIENTIFIC_COLORS)]
+        series_payload[str(well_id)] = _radial_series_entry(str(well_id), well_df, color, compact=compact)
+    return series_payload
+
+
 def save_radial_curves_artifact(
     helper,
     step_index: int,
     radial_df: pd.DataFrame,
     *,
     title: str = "Hydrology Radial Pressure",
+    selected_year: int | None = None,
+    years=None,
 ):
     """Save the deterministic hydrology radial-pressure chart.
 
     ``title`` is shown both in the Plotly heading and as the portal artifact title.
+    With two or more distinct years in an optional ``Year`` column or in ``years`` (which
+    also offers years without curves, e.g. before any well started injecting), the page
+    gets a year dropdown opening on ``default_year(years, selected_year)``.
     """
     prefix = "Hydrology radial pressure graph was not generated"
     try:
@@ -3195,23 +3627,31 @@ def save_radial_curves_artifact(
             add_graph_warning(helper, step_index, f"{prefix} because no valid radial curve records were available.")
             return None
 
-        series_payload = {}
-        well_groups = list(graph_df.groupby(graph_df["ID"].astype(str), sort=True))
-        for index, (well_id, well_df) in enumerate(well_groups):
-            well_df = well_df.sort_values("Distance_km")
-            color = SCIENTIFIC_COLORS[index % len(SCIENTIFIC_COLORS)]
-            series_payload[str(well_id)] = {
-                "label": f"Well {well_id}",
-                "x": [round(float(value), 6) for value in well_df["Distance_km"]],
-                "y": [round(float(value), 6) for value in well_df["Pressure_psi"]],
-                "mode": "lines",
-                "color": color,
-                "hovertemplate": (
-                    "Well: Well "
-                    + str(well_id)
-                    + "<br>Distance: %{x:,.2f} km<br>Pressure: %{y:,.2f} psi<extra></extra>"
-                ),
-            }
+        years = sorted(set(years_in(radial_df)) | {int(year) for year in (years or [])})
+        year_view = None
+        if len(years) < 2:
+            series_payload = _radial_series_payload(graph_df)
+        else:
+            initial_year = default_year(years, selected_year)
+            frames = _frames_by_year(graph_df, years)
+            series_ids = sorted({
+                str(well_id) for frame in frames.values() for well_id in frame["ID"].astype(str)
+            })
+            if not series_ids:
+                add_graph_warning(helper, step_index, f"{prefix} because no valid radial curve records were available.")
+                return None
+            # One colour per well for every year (palette order of the all-year well list).
+            colors = {well_id: SCIENTIFIC_COLORS[index % len(SCIENTIFIC_COLORS)] for index, well_id in enumerate(series_ids)}
+            year_payloads = _fill_year_payloads(
+                {year: _radial_series_payload(frame, colors, compact=True) for year, frame in frames.items()},
+                series_ids,
+                lambda well_id: _radial_series_entry(well_id, None, colors[well_id]),
+            )
+            series_payload = year_payloads[str(initial_year)]
+            year_view = _year_view(
+                title=title, years=years, initial_year=initial_year,
+                payloads=year_payloads, selected_year=selected_year,
+            )
 
         html_text = _multi_curve_selector_plotly_html(
             title=title,
@@ -3225,6 +3665,8 @@ def save_radial_curves_artifact(
             x_range=[0, 20],
             x_dtick=5,
             y_dtick=200,
+            year_view=year_view,
+            year_no_data_message="None of the selected wells had started injecting by Jan 1, {year}.",
         )
         return _write_html_artifact(
             helper,

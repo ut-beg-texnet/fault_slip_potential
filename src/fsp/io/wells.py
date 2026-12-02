@@ -137,7 +137,8 @@ def normalize_wells_to_well_data(
     """Convert pre-processed wells to ProcessedWellData with populated days/rates arrays.
 
     Port of Julia prepare_well_data_for_pressure_scenario.
-    cutoff_date = Dec 31 of (analysis_year - 1).
+    cutoff_date is the last day of history: Dec 31 of (analysis_year - 1), the day before
+    the Jan 1 evaluation instant.
     extrapolate_injection_rates continues the last monthly_fsp rate to cutoff when True.
     """
     if data_type != "monthly_fsp":
@@ -187,8 +188,10 @@ def _prepare_days_rates(
         if "InjectionRate(bbl/day)" not in well_data.columns:
             return np.array([]), np.array([])
         rate = float(well_data.iloc[0]["InjectionRate(bbl/day)"])
-        total_days = (end_date - start_date).days + 1
-        days = np.array([1.0, float(total_days)])
+        # Inject through end_date (inclusive) and shut in the day after it, like MATLAB:
+        # a well with EndYear E injects through Dec 31 of E-1 and steps to 0 on Jan 1 of E.
+        shut_in_day = (end_date - start_date).days + 2
+        days = np.array([1.0, float(shut_in_day)])
         rates = np.array([rate, 0.0])
         return days, rates
 

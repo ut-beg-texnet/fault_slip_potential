@@ -17,9 +17,8 @@ from fsp.monte_carlo.hydrology_mc import run_hydrology_mc_time_series
 from fsp.probabilistic_fsp import displayed_legacy_fsp
 from fsp.io.external_hydrology import (
     available_years,
-    external_year_message,
     pressure_rows_for_faults,
-    resolve_external_year,
+    resolve_external_years,
 )
 from fsp_run import SUMMARY, FspRun, is_geomechanics_cdf, run_step
 from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
@@ -96,6 +95,45 @@ def _fault_summary_for_year(
     return fault_summary
 
 
+def _summary_year_values(fault_df, fsp_df, pressure_df, years, *, include_fsp: bool) -> dict:
+    """Map values for each year of interest: {field: {year: {FaultID: value}}}.
+
+    Uses the same lookups (and 0.0 for a missing fault) as ``_fault_summary_for_year``.
+    """
+    fields = ["summary_fsp", "summary_pressure"] if include_fsp else ["summary_pressure"]
+    values = {field: {} for field in fields}
+    for year in years:
+        summary = _fault_summary_for_year(fault_df, fsp_df, pressure_df, int(year), include_fsp=include_fsp)
+        fault_ids = summary["FaultID"].astype(str)
+        for field in fields:
+            values[field][int(year)] = dict(zip(fault_ids, summary[field].astype(float)))
+    return values
+
+
+def _save_summary_map(run: FspRun, fault_df, fsp_df, pressure_df, years, year_of_interest: int,
+                      *, include_fsp: bool, well_df=None) -> None:
+    """The summary fault map, with a year selector when more than one year of interest."""
+    fault_summary = _fault_summary_for_year(
+        fault_df, fsp_df, pressure_df, year_of_interest, include_fsp=include_fsp,
+    )
+    # Portal CSV not needed; graph artifact covers this output.
+    # run.save_dataset("faults_with_summary_fsp", fault_summary)
+    map_config = _summary_map_configuration(include_fsp)
+    save_fault_results_map_artifact(
+        run.helper, STEP, fault_summary, artifact_key="fsp-summary-map",
+        title=map_config["title"], caption=map_config["caption"], display_order=62,
+        result_fields=map_config["result_fields"], color="#059669",
+        value_column=map_config["value_column"], legend_title=map_config["legend_title"],
+        color_scale=map_config["color_scale"], value_min_default=map_config["value_min_default"],
+        value_max_default=map_config["value_max_default"],
+        field_labels=_summary_map_field_labels(year_of_interest),
+        well_df=well_df,
+        year_values=_summary_year_values(fault_df, fsp_df, pressure_df, years, include_fsp=include_fsp),
+        selected_year=year_of_interest,
+        year_field_labels=_summary_map_field_labels,
+    )
+
+
 def _summary_map_configuration(has_geomechanics_cdf: bool) -> dict:
     if has_geomechanics_cdf:
         return {
@@ -146,7 +184,7 @@ def _deterministic_pressure_rows(scenario, fault_df, years, STRho) -> pd.DataFra
     ])
 
 
-def _run_external_summary(run: FspRun, model: pd.DataFrame, requested_year: int) -> None:
+def _run_external_summary(run: FspRun, model: pd.DataFrame, requested_min, requested_max) -> None:
     """Build the summary from every supplied imported-pressure snapshot."""
     helper = run.helper
     fault_df = run.faults()
@@ -154,10 +192,10 @@ def _run_external_summary(run: FspRun, model: pd.DataFrame, requested_year: int)
         run.warn("No fault dataset was provided, so external summary outputs were skipped.")
         return
 
-    year_of_interest = resolve_external_year(model, requested_year)
-    year_message = external_year_message(requested_year, year_of_interest)
+    map_years, year_message = resolve_external_years(model, requested_min, requested_max)
     if year_message:
         run.warn(year_message)
+    year_of_interest = map_years[-1]
     report_progress("Interpolating imported pressure over supplied years")
     pressure_df = pressure_rows_for_faults(model, fault_df, available_years(model))
     pressure_df["epoch_time"] = pressure_df["Year"].apply(
@@ -173,32 +211,22 @@ def _run_external_summary(run: FspRun, model: pd.DataFrame, requested_year: int)
         run.warn("Geomechanics steps were skipped, so imported-pressure FSP values were not generated.")
         fsp_df = pd.DataFrame(columns=["ID", "Year", "FSP", "epoch_time"])
 
-    fault_summary = _fault_summary_for_year(
-        fault_df, fsp_df, pressure_df, year_of_interest, include_fsp=has_geomechanics_cdf
-    )
     save_summary_artifacts(
         helper, STEP, fsp_df, pressure_df, year_of_interest=year_of_interest,
         include_fsp=has_geomechanics_cdf,
     )
-    map_config = _summary_map_configuration(has_geomechanics_cdf)
-    save_fault_results_map_artifact(
-        helper, STEP, fault_summary, artifact_key="fsp-summary-map",
-        title=map_config["title"], caption=map_config["caption"], display_order=62,
-        result_fields=map_config["result_fields"], color="#059669",
-        value_column=map_config["value_column"], legend_title=map_config["legend_title"],
-        color_scale=map_config["color_scale"], value_min_default=map_config["value_min_default"],
-        value_max_default=map_config["value_max_default"],
-        field_labels=_summary_map_field_labels(year_of_interest),
+    _save_summary_map(
+        run, fault_df, fsp_df, pressure_df, map_years, year_of_interest, include_fsp=has_geomechanics_cdf,
     )
     run.message("External hydrologic model selected; summary uses only the supplied pressure years.")
 
 
 def _summary(run: FspRun) -> None:
     helper = run.helper
-    requested_year = run.requested_year()
+    requested_min, requested_max = run.requested_year_range()
     external_model = run.external_hydrology()
     if external_model is not None:
-        _run_external_summary(run, external_model, requested_year)
+        _run_external_summary(run, external_model, requested_min, requested_max)
         return
 
     model_run = run.model_run()
@@ -206,9 +234,10 @@ def _summary(run: FspRun) -> None:
     # ---- Load injection wells ----
     inj_df, inj_type = run.injection()
     scenario = InjectionScenario(inj_df, inj_type, run.extrapolate_injection_rates(inj_type))
-    window = scenario.window(requested_year)
+    window = scenario.window(requested_min, requested_max)
+    # The time series covers the whole window; the map gets a year selector over the
+    # years of interest and opens on the last one.
     year_of_interest = window.year
-    summary_map_field_labels = _summary_map_field_labels(year_of_interest)
     if window.message:
         run.warn(window.message)
     years_to_analyze = window.years
@@ -263,18 +292,8 @@ def _summary(run: FspRun) -> None:
         )
         fsp_df = pd.DataFrame(columns=["ID", "Year", "FSP", "epoch_time"])
 
-    # ---- Populate fault summary at year of interest ----
-    fault_summary = _fault_summary_for_year(
-        fault_df,
-        fsp_df,
-        pressure_df,
-        year_of_interest,
-        include_fsp=has_geomechanics_cdf,
-    )
-
     # ---- Save outputs ----
     # Portal CSV not needed; graph artifact covers this output.
-    # run.save_dataset("faults_with_summary_fsp", fault_summary)
     # run.save_dataset("pressure_through_time_results", pressure_df)
     # run.save_dataset("fsp_through_time_results", fsp_df)
     report_progress("Generating summary maps")
@@ -286,24 +305,9 @@ def _summary(run: FspRun) -> None:
         year_of_interest=year_of_interest,
         include_fsp=has_geomechanics_cdf,
     )
-    map_config = _summary_map_configuration(has_geomechanics_cdf)
-    save_fault_results_map_artifact(
-        helper,
-        STEP,
-        fault_summary,
-        artifact_key="fsp-summary-map",
-        title=map_config["title"],
-        caption=map_config["caption"],
-        display_order=62,
-        result_fields=map_config["result_fields"],
-        color="#059669",
-        value_column=map_config["value_column"],
-        legend_title=map_config["legend_title"],
-        color_scale=map_config["color_scale"],
-        value_min_default=map_config["value_min_default"],
-        value_max_default=map_config["value_max_default"],
-        field_labels=summary_map_field_labels,
-        well_df=well_info_to_map_df(scenario.well_info),
+    _save_summary_map(
+        run, fault_df, fsp_df, pressure_df, window.selected_years, year_of_interest,
+        include_fsp=has_geomechanics_cdf, well_df=well_info_to_map_df(scenario.well_info),
     )
 
     # Portal CSV not needed; graph artifact covers this output.

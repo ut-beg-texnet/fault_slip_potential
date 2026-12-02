@@ -3,6 +3,7 @@ import html
 import json
 import math
 import os
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -16,11 +17,17 @@ from graphs.artifacts import (
     MODERN_PAPER_BG,
     MODERN_SHADOW,
     MODERN_TEXT_COLOR,
+    YEAR_COLUMN,
     add_graph_warning,
+    default_year,
     graph_artifacts_dir,
     has_columns,
+    is_empty_frame,
     remove_graph_artifact,
     remove_step_messages,
+    year_select_css,
+    year_select_html,
+    years_in,
 )
 
 
@@ -148,20 +155,251 @@ def _well_payload(well_df: pd.DataFrame):
     return rows
 
 
+# ---- Multi-year payload -------------------------------------------------------------
+# A frame with a ``Year`` column carries one block of rows per year; a frame without it
+# (or rows with a blank Year) is shared by every year.
+
+_GRID_AXES_DIFFER = object()
+
+
+def _has_year(df) -> bool:
+    return not is_empty_frame(df) and YEAR_COLUMN in df.columns
+
+
+def _rows_for_year(df, year: int):
+    if not _has_year(df):
+        return df
+    values = pd.to_numeric(df[YEAR_COLUMN], errors="coerce")
+    return df[(values == year) | values.isna()]
+
+
+def _compact_grid(values) -> list:
+    """Round to 0.01 psi and write whole numbers as ints, to keep multi-year HTML small."""
+    rounded = np.round(np.asarray(values, dtype=float), 2).tolist()
+    return [[int(v) if float(v).is_integer() else v for v in row] for row in rounded]
+
+
+def _same_axes(a: dict, b: dict) -> bool:
+    for key in ("latitudes", "longitudes"):
+        if len(a[key]) != len(b[key]) or not np.allclose(a[key], b[key], rtol=0.0, atol=1e-9):
+            return False
+    return True
+
+
+def _multi_year_grid(per_well_grid_df, years: list, selected: int):
+    """Grid payload with ``wellGridsByYear``; None when no grid, _GRID_AXES_DIFFER on mismatch."""
+    if not _has_year(per_well_grid_df):
+        return _grid_payload(per_well_grid_df)
+    per_year = {year: _grid_payload(_rows_for_year(per_well_grid_df, year)) for year in years}
+    present = [payload for payload in per_year.values() if payload is not None]
+    if not present:
+        return None
+    base = per_year.get(selected) or present[0]
+    if any(not _same_axes(payload, base) for payload in present):
+        return _GRID_AXES_DIFFER
+    return {
+        "latitudes": base["latitudes"],
+        "longitudes": base["longitudes"],
+        # Filled in the page from wellGridsByYear, so the default year is not embedded twice.
+        "wellGrids": {},
+        "bounds": base["bounds"],
+        # Colour range default is the max over all years, so colours compare between years.
+        "maxPressure": max(payload["maxPressure"] for payload in present),
+        "wellGridsByYear": {
+            str(year): (
+                {well_id: _compact_grid(grid) for well_id, grid in payload["wellGrids"].items()}
+                if payload is not None else {}
+            )
+            for year, payload in per_year.items()
+        },
+    }
+
+
+def _fault_key(properties: dict, index: int) -> str:
+    for field in ("FaultID", "ID"):
+        value = properties.get(field)
+        if value is not None and str(value) != "":
+            return f"{field}:{value}"
+    return f"row:{index}"
+
+
+def _multi_year_faults(fault_df, years: list, selected: int):
+    """(fault geometries, popup properties by year keyed by fault index) for a yearly fault frame."""
+    if not _has_year(fault_df):
+        return _fault_payload(fault_df), None
+    fault_df = _with_fault_wkt(fault_df)
+    faults, index_by_key, props_by_year = [], {}, {}
+    for year in years:
+        year_props = {}
+        for row_index, row in enumerate(_fault_payload(_rows_for_year(fault_df, year))):
+            key = _fault_key(row["properties"], row_index)
+            if key not in index_by_key:
+                index_by_key[key] = len(faults)
+                faults.append({"wkt": row["wkt"], "properties": dict(row["properties"])})
+            props = dict(row["properties"])
+            props["year"] = year
+            year_props[str(index_by_key[key])] = props
+            if year == selected:
+                faults[index_by_key[key]]["properties"] = props
+        props_by_year[str(year)] = year_props
+    return faults, props_by_year
+
+
+def _multi_year_wells(well_df, years: list, selected: int):
+    """(union of well markers, popup properties by year keyed by marker index)."""
+    if not _has_year(well_df):
+        return _well_payload(well_df), None
+    wells, index_by_id, props_by_year = [], {}, {}
+    for year in years:
+        year_props = {}
+        for row in _well_payload(_rows_for_year(well_df, year)):
+            well_id = row["wellId"]
+            if well_id not in index_by_id:
+                index_by_id[well_id] = len(wells)
+                wells.append(row)
+            year_props[str(index_by_id[well_id])] = row["properties"]
+            if year == selected:
+                wells[index_by_id[well_id]] = row
+        props_by_year[str(year)] = year_props
+    return wells, props_by_year
+
+
+def _multi_year_payload(per_well_grid_df, fault_df, well_df, title: str, years: list, selected: int):
+    """(grid, faults, wells, year_data); grid is None / _GRID_AXES_DIFFER on failure."""
+    grid = _multi_year_grid(per_well_grid_df, years, selected)
+    if grid is None or grid is _GRID_AXES_DIFFER:
+        return grid, None, None, None
+    faults, fault_props_by_year = _multi_year_faults(fault_df, years, selected)
+    wells, well_props_by_year = _multi_year_wells(well_df, years, selected)
+    title_parts = title.split(str(selected))
+    year_data = {
+        "years": [int(year) for year in years],
+        "defaultYear": str(selected),
+        "faultPropsByYear": fault_props_by_year,
+        "wellPropsByYear": well_props_by_year,
+        "titleParts": title_parts if len(title_parts) > 1 else None,
+    }
+    return grid, faults, wells, year_data
+
+
+def _script_json(value) -> str:
+    """Compact JSON that is safe inside an inline <script>."""
+    return json.dumps(value, separators=(",", ":")).replace("</", "<\\/")
+
+
+_YEAR_JS = """
+    const yearData = __YEAR_DATA__;
+    let currentYear = yearData.defaultYear;
+    const allGridWellIds = (function() {
+      const ids = new Set(Object.keys(gridPayload.wellGrids || {}));
+      Object.keys(gridPayload.wellGridsByYear || {}).forEach(function(year) {
+        Object.keys(gridPayload.wellGridsByYear[year] || {}).forEach(function(wellId) { ids.add(wellId); });
+      });
+      return Array.from(ids).sort();
+    })();
+    // Grid wells stay selected across years; a well with no grid in a year adds nothing.
+    selectedWells = new Set(allGridWellIds);
+
+    function applyYearState(yearKey) {
+      currentYear = String(yearKey);
+      if (gridPayload.wellGridsByYear) {
+        gridPayload.wellGrids = gridPayload.wellGridsByYear[currentYear] || {};
+      }
+      if (yearData.faultPropsByYear) {
+        const yearProps = yearData.faultPropsByYear[currentYear] || {};
+        faultLayers.forEach(function(item) {
+          const props = yearProps[item.key];
+          const fallback = Object.assign({}, faults[Number(item.key)].properties || {}, {pressure_psi: 'n/a', year: Number(currentYear)});
+          item.layer.setPopupContent(popupHtml(props || fallback));
+          item.layer.setStyle(props ? {opacity: 0.95, dashArray: null} : {opacity: 0.35, dashArray: '4, 6'});
+        });
+      }
+      if (yearData.wellPropsByYear) {
+        const yearWells = yearData.wellPropsByYear[currentYear] || {};
+        wellMarkerLayers.forEach(function(item, index) {
+          const props = yearWells[String(index)];
+          item.inactive = !props;
+          if (props) item.layer.setPopupContent(popupHtml(props));
+        });
+      }
+      if (yearData.titleParts) {
+        document.getElementById('title-chip').textContent = yearData.titleParts.join(currentYear);
+      }
+    }
+
+    // Swaps layers in place: the map view, well selections and colour range inputs are kept.
+    function setYear(value) {
+      applyYearState(value);
+      populateWellControls();
+      populateLayerControls('well-marker-controls', wellMarkerLayers, selectedWellMarkers, updateWellMarkerLayers, 'well-marker-search');
+      updateWellMarkerLayers();
+      updatePressureOverlay();
+    }"""
+
+
+def _year_html_parts(year_data: Optional[dict]) -> dict:
+    """Template fragments for the year dropdown; the single-year values reproduce the old page."""
+    if year_data is None:
+        return {
+            "year_css": "",
+            "title_chip_attr": "",
+            "year_toolbar_html": "",
+            "year_js": "",
+            "color_auto_max": "maxValue",
+            "all_grid_wells_expr": "Object.keys(gridPayload.wellGrids || {})",
+            "layer_control_filter": "",
+            "well_marker_active": "",
+            "year_init_js": "",
+        }
+    select_html = year_select_html(
+        year_data["years"], int(year_data["defaultYear"]), onchange="setYear(this.value)",
+    )
+    year_css = year_select_css() + f"""
+    .toolbar-year {{
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid {MODERN_BORDER_COLOR};
+    }}
+    .toolbar-year .year-select-label {{
+      display: flex;
+      justify-content: space-between;
+    }}
+"""
+    return {
+        "year_css": year_css,
+        "title_chip_attr": ' id="title-chip"',
+        "year_toolbar_html": f'\n    <div class="toolbar-year">{select_html}</div>',
+        "year_js": _YEAR_JS.replace("__YEAR_DATA__", _script_json(year_data)),
+        "color_auto_max": "Math.max(maxValue, gridPayload.maxPressure || 0)",
+        "all_grid_wells_expr": "allGridWellIds",
+        "layer_control_filter": "\n        if (item.inactive) return;",
+        "well_marker_active": " && !item.inactive",
+        "year_init_js": "\n    applyYearState(currentYear);",
+    }
+
+
 def _hydrology_map_html(
     title: str,
     grid_payload: dict,
     faults: list,
     wells: list,
     show_grid_extent: bool = False,
+    year_data: Optional[dict] = None,
 ) -> str:
     """Build the standalone Leaflet hydrology map HTML.
 
     When ``show_grid_extent`` is true (Theis path), draw a black rectangle around
     the pressure-evaluation grid and add a matching legend key.
+
+    ``year_data`` (from ``_multi_year_payload``) adds the toolbar year dropdown; without it
+    the page is exactly the single-year map.
     """
     title_json = json.dumps(title)
-    payload_json = json.dumps(grid_payload)
+    year_parts = _year_html_parts(year_data)
+    if year_data is None:
+        payload_json = json.dumps(grid_payload)
+    else:
+        payload_json = _script_json(grid_payload)
     faults_json = json.dumps(faults)
     wells_json = json.dumps(wells)
     color_scale_json = json.dumps(PRESSURE_COLOR_SCALE)
@@ -205,6 +443,15 @@ def _hydrology_map_html(
         grid_extent_css = ""
         grid_extent_legend_html = ""
         grid_extent_js = ""
+    year_css = year_parts["year_css"]
+    title_chip_attr = year_parts["title_chip_attr"]
+    year_toolbar_html = year_parts["year_toolbar_html"]
+    year_js = year_parts["year_js"]
+    color_auto_max = year_parts["color_auto_max"]
+    all_grid_wells_expr = year_parts["all_grid_wells_expr"]
+    layer_control_filter = year_parts["layer_control_filter"]
+    well_marker_active = year_parts["well_marker_active"]
+    year_init_js = year_parts["year_init_js"]
     return f"""<!doctype html>
 <html>
 <head>
@@ -403,7 +650,7 @@ def _hydrology_map_html(
     .legend .range-row {{
       margin-top: 10px;
     }}
-    {grid_extent_css}
+    {grid_extent_css}{year_css}
     .title-chip {{
       position: absolute;
       top: 12px;
@@ -440,8 +687,8 @@ def _hydrology_map_html(
 </head>
 <body>
   <div id="map"></div>
-  <div class="title-chip">{escaped_title}</div>
-  <div class="toolbar">
+  <div class="title-chip"{title_chip_attr}>{escaped_title}</div>
+  <div class="toolbar">{year_toolbar_html}
     <div class="toolbar-title">Pressure Grid Wells</div>
     <input id="well-grid-search" type="search" placeholder="Search wells" oninput="populateWellControls()">
     <div class="toolbar-row">
@@ -498,7 +745,7 @@ def _hydrology_map_html(
     let pressureOverlay = null;
     let gridExtentLayer = null;
     const faultLayers = [];
-    const wellMarkerLayers = [];
+    const wellMarkerLayers = [];{year_js}
 
     const map = L.map('map', {{preferCanvas: true}});
     L.tileLayer('https://{{s}}.basemaps.cartocdn.com/light_all/{{z}}/{{x}}/{{y}}{{r}}.png?key={CARTO_BASEMAP_API_KEY}', {{
@@ -589,7 +836,7 @@ def _hydrology_map_html(
           maxValue = Math.max(maxValue, Number(grid[r][c]) || 0);
         }}
       }}
-      const colorRange = selectedColorRange(maxValue);
+      const colorRange = selectedColorRange({color_auto_max});
       const colorSpan = colorRange.maxValue - colorRange.minValue || 1;
       const threshold = Math.max(maxValue * 0.01, 1e-9);
       for (let r = 0; r < rows; r++) {{
@@ -659,7 +906,7 @@ def _hydrology_map_html(
     }}
 
     function setAllWells(enabled) {{
-      selectedWells = new Set(enabled ? Object.keys(gridPayload.wellGrids || {{}}) : []);
+      selectedWells = new Set(enabled ? {all_grid_wells_expr} : []);
       populateWellControls();
       updatePressureOverlay();
     }}
@@ -677,7 +924,7 @@ def _hydrology_map_html(
       const query = searchInputId ? String(document.getElementById(searchInputId).value || '').toLowerCase() : '';
       container.innerHTML = '';
       items.forEach(function(item) {{
-        if (query && !String(item.label).toLowerCase().includes(query)) return;
+        if (query && !String(item.label).toLowerCase().includes(query)) return;{layer_control_filter}
         const label = document.createElement('label');
         label.className = 'well-option';
         const input = document.createElement('input');
@@ -704,7 +951,7 @@ def _hydrology_map_html(
 
     function updateWellMarkerLayers() {{
       wellMarkerLayers.forEach(function(item) {{
-        const enabled = selectedWellMarkers.has(item.key);
+        const enabled = selectedWellMarkers.has(item.key){well_marker_active};
         if (enabled && !map.hasLayer(item.layer)) item.layer.addTo(map);
         if (!enabled && map.hasLayer(item.layer)) map.removeLayer(item.layer);
       }});
@@ -766,7 +1013,7 @@ def _hydrology_map_html(
       wellMarkerLayers.push({{key: key, label: String(label), layer: marker}});
     }});
 
-    {grid_extent_js}
+    {grid_extent_js}{year_init_js}
     populateWellControls();
     setAllFaults(true);
     setAllWellMarkers(true);
@@ -796,18 +1043,46 @@ def save_direct_hydrology_pressure_map_artifact(
     caption: str,
     display_order: int,
     show_grid_extent: bool = False,
+    selected_year=None,
 ):
+    """Write and register the Leaflet hydrology pressure map.
+
+    Each frame may carry a ``Year`` column (``artifacts.YEAR_COLUMN``); a frame without it
+    is shared by all years. With two or more years the map gets a year dropdown defaulting
+    to ``default_year(years, selected_year)``; otherwise the page is the single-year map.
+    """
     prefix = f"{title} map was not generated"
+    year_prefix = f"{title} map shows a single year"
     try:
         remove_step_messages(helper, step_index, prefix)
-        grid = _grid_payload(per_well_grid_df)
+        remove_step_messages(helper, step_index, year_prefix)
+        years = sorted(set(years_in(per_well_grid_df)) | set(years_in(fault_df)) | set(years_in(well_df)))
+        grid, faults, wells, year_data = None, None, None, None
+        if len(years) >= 2:
+            selected = default_year(years, selected_year)
+            grid, faults, wells, year_data = _multi_year_payload(
+                per_well_grid_df, fault_df, well_df, title, years, selected,
+            )
+            if grid is _GRID_AXES_DIFFER:
+                add_graph_warning(
+                    helper, step_index,
+                    f"{year_prefix} ({selected}) because the pressure grid axes differ between years.",
+                )
+                per_well_grid_df, fault_df, well_df = (
+                    _rows_for_year(df, selected) for df in (per_well_grid_df, fault_df, well_df)
+                )
+                grid, year_data = None, None
+        if year_data is None:
+            grid = _grid_payload(per_well_grid_df)
+            faults, wells = _fault_payload(fault_df), _well_payload(well_df)
         if grid is None:
             add_graph_warning(helper, step_index, f"{prefix} because required per-well pressure grid columns are missing.")
             return None
 
         html_text = _hydrology_map_html(
-            title, grid, _fault_payload(fault_df), _well_payload(well_df),
+            title, grid, faults, wells,
             show_grid_extent=show_grid_extent,
+            year_data=year_data,
         )
         output_path = os.path.join(graph_artifacts_dir(helper), f"{artifact_key}.html")
         with open(output_path, "w", encoding="utf-8") as fh:

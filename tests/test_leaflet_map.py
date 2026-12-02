@@ -1,13 +1,16 @@
+import csv
 import json
 import os
 import sys
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from graphs.leaflet_map import (
     DETERMINISTIC_GEOMECHANICS_FIELD_LABELS,
+    _apply_year_values,
     _pressure_grid_to_rgba,
     save_fault_results_map_artifact,
     save_hydrology_heatmap_fault_map_artifact,
@@ -21,7 +24,7 @@ from graphs.hydrology_map import (
 )
 from graphs.injection_rate import save_injection_rate_graph_artifact
 from graphs.mohr_diagram import save_mohr_diagram_graph_artifact
-from graphs.artifacts import FSP_COLOR_SCALE
+from graphs.artifacts import FSP_COLOR_SCALE, SLIP_PRESSURE_COLOR_SCALE
 
 
 class DummyHelper:
@@ -796,3 +799,221 @@ def test_hydrology_step_does_not_emit_legacy_arcgis_heatmap_parameter():
 
     assert "hydrology_heatmap_data_arcgis" not in step4_source
     assert step4_source.count("show_grid_extent=True") == 1
+
+
+def _summary_faults_df():
+    return pd.DataFrame({
+        "FaultID": ["fault-1", "fault-2"],
+        "wkt": ["LINESTRING (-100 31,-99.9 31.1)", "LINESTRING (-100.2 31.2,-100.1 31.3)"],
+        "Latitude(WGS84)": [31.0, 31.2],
+        "Longitude(WGS84)": [-100.0, -100.2],
+        "summary_fsp": [0.2, 0.8],
+        "summary_pressure": [100.0, 500.0],
+    })
+
+
+def _summary_year_field_labels(year):
+    return {"summary_fsp": f"FSP {year}", "summary_pressure": f"Pressure Change {year}"}
+
+
+def _save_summary_map(helper, faults_df, **kwargs):
+    options = dict(
+        artifact_key="fsp-summary-map",
+        title="Summary FSP Map",
+        caption="Leaflet map of summary FSP and pressure results by fault.",
+        display_order=62,
+        result_fields=["summary_fsp", "summary_pressure"],
+        color="#059669",
+        value_column="summary_fsp",
+        legend_title="Summary FSP",
+        color_scale=FSP_COLOR_SCALE,
+        value_min_default=0.0,
+        value_max_default=1.0,
+    )
+    options.update(kwargs)
+    return save_fault_results_map_artifact(helper, 0, faults_df, **options)
+
+
+# Insertion order is deliberately unsorted; fault-2 has no FSP value for 2023.
+MULTI_YEAR_VALUES = {
+    "summary_fsp": {
+        2025: {"fault-1": 0.3, "fault-2": 0.9},
+        2023: {"fault-1": 0.1},
+        2024: {"fault-1": 0.2, "fault-2": 0.5},
+    },
+    "summary_pressure": {
+        2025: {"fault-1": 150.0, "fault-2": 900.0},
+        2023: {"fault-1": 10.0, "fault-2": 50.0},
+        2024: {"fault-1": 80.0, "fault-2": 400.0},
+    },
+}
+YEAR_COLUMNS = [f"{field}_{year}" for field in ("summary_fsp", "summary_pressure") for year in (2023, 2024, 2025)]
+
+
+def test_single_year_values_give_same_manifest_and_csvs_as_without_year_values(tmp_path):
+    plain_dir = tmp_path / "plain"
+    year_dir = tmp_path / "year"
+    plain_dir.mkdir()
+    year_dir.mkdir()
+    plain_helper = DummyHelper(plain_dir)
+    year_helper = DummyHelper(year_dir)
+
+    plain_path = _save_summary_map(plain_helper, _summary_faults_df())
+    year_path = _save_summary_map(
+        year_helper,
+        _summary_faults_df().assign(summary_fsp=None, summary_pressure=0.0),
+        year_values={
+            "summary_fsp": {2024: {"fault-1": 0.2, "fault-2": 0.8}},
+            "summary_pressure": {2024: {"fault-1": 100.0, "fault-2": 500.0}},
+        },
+        selected_year=2024,
+        year_field_labels=_summary_year_field_labels,
+    )
+
+    plain_manifest = json.load(open(plain_path, encoding="utf-8"))
+    year_manifest = json.load(open(year_path, encoding="utf-8"))
+    assert "valueSelector" not in year_manifest
+    assert year_manifest == plain_manifest
+    plain_csvs = sorted(path.name for path in (plain_dir / "graphs" / "map_data").iterdir())
+    year_csvs = sorted(path.name for path in (year_dir / "graphs" / "map_data").iterdir())
+    assert year_csvs == plain_csvs
+    for name in plain_csvs:
+        assert (year_dir / "graphs" / "map_data" / name).read_text() == (plain_dir / "graphs" / "map_data" / name).read_text()
+    assert year_helper.origArgsData["SessionState"]["StepState"][0]["Messages"] == []
+
+
+def test_multi_year_values_add_year_selector_and_per_year_columns(tmp_path):
+    helper = DummyHelper(tmp_path)
+
+    output_path = _save_summary_map(
+        helper,
+        _summary_faults_df(),
+        year_values=MULTI_YEAR_VALUES,
+        year_field_labels=_summary_year_field_labels,
+        field_labels=_summary_year_field_labels(2025),
+    )
+
+    assert output_path is not None
+    manifest = json.load(open(output_path, encoding="utf-8"))
+    selector = manifest["valueSelector"]
+    assert selector["version"] == 1
+    assert selector["key"] == "year"
+    assert selector["title"] == "Year"
+    assert selector["defaultValue"] == "2025"
+    assert [option["value"] for option in selector["options"]] == ["2023", "2024", "2025"]
+    assert [option["label"] for option in selector["options"]] == ["2023", "2024", "2025"]
+    assert selector["options"][0]["fields"] == {
+        "summary_fsp": "summary_fsp_2023",
+        "summary_pressure": "summary_pressure_2023",
+    }
+    assert selector["options"][0]["fieldLabels"] == {
+        "summary_fsp": "FSP 2023",
+        "summary_pressure": "Pressure Change 2023",
+    }
+
+    layers = {layer["key"]: layer for layer in manifest["layers"]}
+    for key in ("fault-results", "fault-midpoints", "fault-result-1", "fault-midpoint-1", "fault-result-2", "fault-midpoint-2"):
+        layer = layers[key]
+        assert set(YEAR_COLUMNS) <= set(layer["propertyFields"]), key
+        assert not set(YEAR_COLUMNS) & set(layer["popupFields"]), key
+        assert {"summary_fsp", "summary_pressure"} <= set(layer["popupFields"]), key
+        assert layer["style"]["missingColor"] == "#9ca3af", key
+        assert layer["style"]["valueColumn"] == "summary_fsp", key
+        csv_df = pd.read_csv(tmp_path / layer["source"]["path"])
+        assert set(YEAR_COLUMNS) <= set(csv_df.columns), key
+
+    fault_layer = layers["fault-results"]
+    # FSP keeps its fixed 0-1 scale with a year selector.
+    assert fault_layer["style"]["minValue"] == 0.0
+    assert fault_layer["style"]["maxValue"] == 1.0
+    assert fault_layer["style"]["legendTitle"] == "Summary FSP"
+
+    # The plain column holds the default (latest) year, so an older portal still shows a valid map.
+    fault_df = pd.read_csv(tmp_path / fault_layer["source"]["path"])
+    assert list(fault_df["summary_fsp"]) == [0.3, 0.9]
+    assert list(fault_df["summary_pressure"]) == [150.0, 900.0]
+    assert list(fault_df["summary_pressure_2023"]) == [10.0, 50.0]
+
+    # fault-2 has no 2023 FSP value: an empty CSV cell, not 0.
+    with open(tmp_path / fault_layer["source"]["path"], newline="", encoding="utf-8") as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert rows[0]["summary_fsp_2023"] == "0.1"
+    assert rows[1]["summary_fsp_2023"] == ""
+    single_fault_layer = layers["fault-result-2"]
+    with open(tmp_path / single_fault_layer["source"]["path"], newline="", encoding="utf-8") as csv_file:
+        single_rows = list(csv.DictReader(csv_file))
+    assert single_rows[0]["FaultID"] == "fault-2"
+    assert single_rows[0]["summary_fsp_2023"] == ""
+    assert float(single_rows[0]["summary_fsp_2024"]) == 0.5
+    assert helper.origArgsData["SessionState"]["StepState"][0]["Messages"] == []
+
+
+def test_multi_year_pressure_map_uses_one_range_across_all_years(tmp_path):
+    helper = DummyHelper(tmp_path)
+
+    output_path = _save_summary_map(
+        helper,
+        _summary_faults_df().drop(columns=["summary_fsp"]),
+        result_fields=["summary_pressure"],
+        value_column="summary_pressure",
+        legend_title="Summary Pressure",
+        color_scale=SLIP_PRESSURE_COLOR_SCALE,
+        value_min_default=None,
+        value_max_default=None,
+        year_values={"summary_pressure": MULTI_YEAR_VALUES["summary_pressure"]},
+        selected_year=2024,
+    )
+
+    manifest = json.load(open(output_path, encoding="utf-8"))
+    assert manifest["valueSelector"]["defaultValue"] == "2024"
+    assert "fieldLabels" not in manifest["valueSelector"]["options"][0]
+    fault_layer = next(layer for layer in manifest["layers"] if layer["key"] == "fault-results")
+    assert fault_layer["style"]["minValue"] == 10.0
+    assert fault_layer["style"]["maxValue"] == 900.0
+    assert fault_layer["style"]["missingColor"] == "#9ca3af"
+    fault_df = pd.read_csv(tmp_path / fault_layer["source"]["path"])
+    assert list(fault_df["summary_pressure"]) == [80.0, 400.0]
+    assert "summary_fsp_2024" not in fault_df.columns
+
+
+def test_multi_year_unknown_selected_year_falls_back_to_latest_with_warning(tmp_path):
+    helper = DummyHelper(tmp_path)
+
+    output_path = _save_summary_map(helper, _summary_faults_df(), year_values=MULTI_YEAR_VALUES, selected_year=2030)
+
+    assert output_path is not None
+    manifest = json.load(open(output_path, encoding="utf-8"))
+    assert manifest["valueSelector"]["defaultValue"] == "2025"
+    messages = helper.origArgsData["SessionState"]["StepState"][0]["Messages"]
+    assert len(messages) == 1
+    assert "2030" in messages[0]["MessageContent"]
+    assert messages[0]["MessageLevel"] == 1
+
+
+@pytest.mark.parametrize("year_values", [
+    ["summary_fsp"],
+    {"summary_fsp": [0.1, 0.2]},
+    {"summary_fsp": {"twenty-twenty": {"fault-1": 0.1}, 2024: {"fault-1": 0.2}}},
+    {"summary_fsp": {2023: [0.1], 2024: {"fault-1": 0.2}}},
+    {"summary_fsp": {2023: {"fault-1": "high"}, 2024: {"fault-1": 0.2}}},
+])
+def test_malformed_year_values_warn_and_return_none(tmp_path, year_values):
+    helper = DummyHelper(tmp_path)
+
+    output_path = _save_summary_map(helper, _summary_faults_df(), year_values=year_values)
+
+    assert output_path is None
+    assert helper.origArgsData["GraphArtifacts"] == []
+    messages = helper.origArgsData["SessionState"]["StepState"][0]["Messages"]
+    assert len(messages) == 1
+    assert messages[0]["MessageContent"].startswith("Summary FSP Map map was not generated")
+
+
+def test_apply_year_values_without_years_returns_frame_unchanged():
+    faults_df = _summary_faults_df()
+
+    for year_values in (None, {}, {"summary_fsp": {}}):
+        df, selector, extra_columns = _apply_year_values(faults_df, "FaultID", year_values)
+        assert df is faults_df
+        assert selector is None
+        assert extra_columns == []
